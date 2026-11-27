@@ -85,7 +85,7 @@ Les algorithmes Python interagissent directement avec SQL Server via `pyodbc` po
 - **Objectif** : Identifier les jeunes qui risquent d'abandonner le Pass Jeunes.
 - **Algorithme** : Stacking Classifier (combinaison de Random Forest, XGBoost, et Logistic Regression).
 - **Features** : RFM (Récence, Fréquence, Montant), âge, historique transactionnel (38 variables).
-- **Performance** : F1-score 0,62, AUC-ROC 0,77 (validation croisée 5 plis).
+- **Performance** : F1-score 0,62 et AUC-ROC 0,77 (Stacking) sur un jeu de 2 000 profils synthétiques ; F1 en validation croisée 5 plis : 0,55 ± 0,02.
 - **Intégration** : scores de risque réintégrés dans le DWH puis le cube SSAS.
 
 ### 2. Segmentation Comportementale (Clustering)
