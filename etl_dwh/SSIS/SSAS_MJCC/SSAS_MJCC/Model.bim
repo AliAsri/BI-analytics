@@ -64,9 +64,10 @@
           },
           {
             "name": "date_creation",
-            "dataType": "string",
+            "dataType": "dateTime",
             "sourceColumn": "date_creation",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "DBDate",
+            "formatString": "Short Date"
           },
           {
             "name": "date_chargement",
@@ -143,9 +144,10 @@
           },
           {
             "name": "date_naissance",
-            "dataType": "string",
+            "dataType": "dateTime",
             "sourceColumn": "date_naissance",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "DBDate",
+            "formatString": "Short Date"
           },
           {
             "name": "nationalite",
@@ -180,9 +182,10 @@
           },
           {
             "name": "date_inscription",
-            "dataType": "string",
+            "dataType": "dateTime",
             "sourceColumn": "date_inscription",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "DBDate",
+            "formatString": "Short Date"
           },
           {
             "name": "date_chargement",
@@ -194,7 +197,65 @@
           {
             "name": "est_membre_association",
             "dataType": "boolean",
-            "sourceColumn": "est_membre_association"
+            "sourceColumn": "est_membre_association",
+            "sourceProviderType": "Boolean"
+          },
+          {
+            "name": "churn_probability",
+            "dataType": "double",
+            "sourceColumn": "churn_probability",
+            "formatString": "0.00%",
+            "sourceProviderType": "Numeric"
+          },
+          {
+            "name": "churn_predicted",
+            "dataType": "boolean",
+            "sourceColumn": "churn_predicted",
+            "formatString": "\"TRUE\";\"TRUE\";\"FALSE\"",
+            "sourceProviderType": "Boolean"
+          },
+          {
+            "name": "churn_risk_segment",
+            "dataType": "string",
+            "sourceColumn": "churn_risk_segment",
+            "sourceProviderType": "WChar"
+          },
+          {
+            "name": "churn_date_score",
+            "dataType": "dateTime",
+            "sourceColumn": "churn_date_score",
+            "formatString": "Short Date",
+            "sourceProviderType": "DBDate"
+          },
+          {
+            "name": "segment_beneficiaire",
+            "dataType": "string",
+            "sourceColumn": "segment_beneficiaire",
+            "sourceProviderType": "WChar"
+          },
+          {
+            "name": "recommandation_offre_1",
+            "dataType": "string",
+            "sourceColumn": "recommandation_offre_1",
+            "sourceProviderType": "WChar"
+          },
+          {
+            "name": "recommandation_offre_2",
+            "dataType": "string",
+            "sourceColumn": "recommandation_offre_2",
+            "sourceProviderType": "WChar"
+          },
+          {
+            "name": "recommandation_offre_3",
+            "dataType": "string",
+            "sourceColumn": "recommandation_offre_3",
+            "sourceProviderType": "WChar"
+          },
+          {
+            "name": "secteur_recommande",
+            "dataType": "string",
+            "sourceColumn": "secteur_recommande",
+            "sourceProviderType": "WChar"
           }
         ],
         "partitions": [
@@ -203,7 +264,7 @@
             "dataView": "full",
             "source": {
               "type": "query",
-              "query": " \t\t\t\tSELECT [dbo].[dim_beneficiaire].*   FROM [dbo].[dim_beneficiaire] ",
+              "query": "SELECT b.[beneficiaire_id], b.[source_id], b.[cin], b.[nom], b.[prenom], b.[genre], b.[date_naissance], b.[nationalite], b.[type_statut], b.[en_situation_handicap], b.[statut_pass], b.[tranche_age], b.[date_inscription], b.[est_membre_association], b.[date_chargement], ml.[churn_probability], ml.[churn_predicted], ml.[churn_risk_segment], ml.[churn_date_score], ml.[segment_beneficiaire], ml.[recommandation_offre_1], ml.[recommandation_offre_2], ml.[recommandation_offre_3], ml.[secteur_recommande] FROM [dbo].[dim_beneficiaire] AS b LEFT JOIN [dbo].[ml_score_beneficiaire] AS ml ON ml.[beneficiaire_source_id] = b.[source_id]",
               "dataSource": "SqlServer localhost DWH_MJCC"
             }
           }
@@ -211,7 +272,7 @@
         "annotations": [
           {
             "name": "_TM_ExtProp_QueryDefinition",
-            "value": " \t\t\t\tSELECT [dbo].[dim_beneficiaire].*   FROM [dbo].[dim_beneficiaire] "
+            "value": "SELECT b.[beneficiaire_id], b.[source_id], b.[cin], b.[nom], b.[prenom], b.[genre], b.[date_naissance], b.[nationalite], b.[type_statut], b.[en_situation_handicap], b.[statut_pass], b.[tranche_age], b.[date_inscription], b.[est_membre_association], b.[date_chargement], ml.[churn_probability], ml.[churn_predicted], ml.[churn_risk_segment], ml.[churn_date_score], ml.[segment_beneficiaire], ml.[recommandation_offre_1], ml.[recommandation_offre_2], ml.[recommandation_offre_3], ml.[secteur_recommande] FROM [dbo].[dim_beneficiaire] AS b LEFT JOIN [dbo].[ml_score_beneficiaire] AS ml ON ml.[beneficiaire_source_id] = b.[source_id]"
           },
           {
             "name": "_TM_ExtProp_DbTableName",
@@ -231,6 +292,26 @@
           {
             "name": "Nb_Beneficiaires_Membres_Associations",
             "expression": "CALCULATE(COUNTROWS(dim_beneficiaire), dim_beneficiaire[est_membre_association] = TRUE())",
+            "formatString": "#,##0"
+          },
+          {
+            "name": "Taux_Churn_Predit",
+            "expression": "DIVIDE(CALCULATE(COUNTROWS(dim_beneficiaire), dim_beneficiaire[churn_predicted] = TRUE()), CALCULATE(COUNTROWS(dim_beneficiaire), NOT ISBLANK(dim_beneficiaire[churn_probability])), 0)",
+            "formatString": "0.0%"
+          },
+          {
+            "name": "Nb_Beneficiaires_A_Risque",
+            "expression": "CALCULATE(COUNTROWS(dim_beneficiaire), dim_beneficiaire[churn_risk_segment] = \"Eleve\")",
+            "formatString": "#,##0"
+          },
+          {
+            "name": "Score_Churn_Moyen",
+            "expression": "AVERAGE(dim_beneficiaire[churn_probability])",
+            "formatString": "0.0%"
+          },
+          {
+            "name": "Nb_Beneficiaires_Scores",
+            "expression": "CALCULATE(COUNTROWS(dim_beneficiaire), NOT ISBLANK(dim_beneficiaire[churn_probability]))",
             "formatString": "#,##0"
           }
         ]
@@ -270,9 +351,10 @@
           },
           {
             "name": "date_ouverture",
-            "dataType": "string",
+            "dataType": "dateTime",
             "sourceColumn": "date_ouverture",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "DBDate",
+            "formatString": "Short Date"
           },
           {
             "name": "date_chargement",
@@ -343,9 +425,9 @@
           },
           {
             "name": "valeur_avantage",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "valeur_avantage",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "unite_avantage",
@@ -355,9 +437,9 @@
           },
           {
             "name": "tarif_pass_jeunes",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "tarif_pass_jeunes",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "actif",
@@ -398,33 +480,33 @@
           },
           {
             "name": "tarif_public",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "tarif_public",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "montant_a_debiter",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "montant_a_debiter",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "montant_a_payer",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "montant_a_payer",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "solde_initial",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "solde_initial",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "solde_mensuel",
-            "dataType": "string",
+            "dataType": "double",
             "sourceColumn": "solde_mensuel",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "Numeric"
           },
           {
             "name": "ville_offre",
@@ -558,7 +640,7 @@
             "isKey": true,
             "sourceColumn": "date_complete",
             "formatString": "General Date",
-            "sourceProviderType": "WChar"
+            "sourceProviderType": "DBDate"
           },
           {
             "name": "jour",

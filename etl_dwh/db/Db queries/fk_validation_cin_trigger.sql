@@ -26,18 +26,18 @@ CREATE TABLE cin_beneficiaires_valides (
     date_sync       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
--- Cette table est repeuplee par un package SSIS dedie
--- (ex : 04_Sync_CIN_Miroir.dtsx), execute juste avant tout
--- chargement touchant personne_association :
---
---   Source OLE DB (PassJeunesDB) :
---     SELECT cin FROM dbo.Beneficiaire
---   Destination ODBC (jam3iya_db) :
---     TRUNCATE puis INSERT INTO cin_beneficiaires_valides (cin)
---
--- Frequence recommandee : a chaque execution du pipeline
--- (avant le chargement de personne_association), pour rester
--- synchronisee avec les nouveaux beneficiaires inscrits.
+-- Alimentation de la table miroir :
+--   * Donnees de demonstration : executer
+--     source_data_sql/scripts_sql/00_jam3iya_cin_beneficiaires_valides.sql
+--     APRES ce script et AVANT 08_jam3iya_personne_association.sql.
+--     Sans cela, le trigger rejette toutes les personnes liees a un
+--     beneficiaire (et tout le lot INSERT qui les contient).
+--   * En production : un job de synchronisation (ex. flux SSIS
+--     PassJeunesDB.dbo.Beneficiaire -> cin_beneficiaires_valides) doit
+--     ajouter les nouveaux CIN avant tout chargement de
+--     personne_association. Preferer un upsert
+--     (INSERT ... ON DUPLICATE KEY UPDATE date_sync = NOW()) a un
+--     TRUNCATE + INSERT, qui laisse la table vide pendant la copie.
 
 -- ── Etape 2 : trigger de validation a l'insertion ─────────
 DROP TRIGGER IF EXISTS trg_check_cin_before_insert;
@@ -97,11 +97,11 @@ DELIMITER ;
 -- Doit echouer (CIN inexistant) :
 --   INSERT INTO personne_association
 --     (association_id, jeune_cin, nom, prenom, genre, type_personne, role, date_debut, statut)
---   VALUES (1, 'ZZ999999', 'Test', 'Test', 'Homme', 'Membre_Bureau', 'Membre', CURDATE(), 'Actif');
+--   VALUES (1, 'ZZ999999', 'Test', 'Test', 'Homme', 'Membre_Bureau', 'Secretaire', CURDATE(), 'Actif');
 --
 -- Doit reussir (jeune_cin NULL, lien optionnel non renseigne) :
 --   INSERT INTO personne_association
 --     (association_id, jeune_cin, nom, prenom, genre, type_personne, role, date_debut, statut)
---   VALUES (1, NULL, 'Test', 'Test', 'Homme', 'Membre_Bureau', 'Membre', CURDATE(), 'Actif');
+--   VALUES (1, NULL, 'Test', 'Test', 'Homme', 'Membre_Bureau', 'Secretaire', CURDATE(), 'Actif');
 
 SELECT 'Trigger de validation cross-SGBD installe avec succes sur personne_association.' AS message;

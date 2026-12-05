@@ -81,7 +81,7 @@ CREATE TABLE personne_association (
     genre                VARCHAR(10)  NOT NULL,
     type_personne        VARCHAR(20)  NOT NULL DEFAULT 'Membre_Bureau'
                           CHECK (type_personne IN ('Membre_Bureau', 'Animateur')),
-    role                 VARCHAR(50)  NOT NULL DEFAULT 'Membre_Bureau'
+    role                 VARCHAR(50)  NOT NULL   -- pas de valeur par defaut : 'Membre_Bureau' n'est pas un role valide
                           CHECK (role IN ('President', 'Vice_President', 'Tresorier',
                                           'Secretaire', 'Animateur')),
     specialite           VARCHAR(100),          -- rempli si type_personne = Animateur
