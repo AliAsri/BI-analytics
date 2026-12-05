@@ -13,8 +13,10 @@ Prerequisites:
     pip install tqdm numpy
 """
 
+import math
 import random
 import sys
+import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -109,6 +111,28 @@ def safe_add_years(d: date, years: int) -> date:
         # 29 fevrier sur une annee non bissextile -> repli au 28 fevrier
         return d.replace(year=d.year + years, day=28)
 
+def sans_accents(s) -> str:
+    """Normalise un libelle geographique pour comparer 'Fès-Meknès' et 'Fes-Meknes'."""
+    if s is None:
+        return ""
+    return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).lower()
+
+def poisson(lam: float) -> int:
+    """Tirage de Poisson (Knuth) sur le generateur `random`, pour garder une seule graine."""
+    if lam <= 0:
+        return 0
+    seuil, k, p = math.exp(-lam), 0, 1.0
+    while True:
+        p *= random.random()
+        if p <= seuil:
+            return k
+        k += 1
+
+def saison(mois: int) -> float:
+    """Saisonnalite de l'usage du Pass (pic estival)."""
+    return {1: .7, 2: .7, 3: .9, 4: 1.0, 5: 1.1, 6: 1.3,
+            7: 1.5, 8: 1.4, 9: 1.2, 10: 1.0, 11: .8, 12: .9}.get(mois, 1.0)
+
 def esc_sql(v, dialect="mssql") -> str:
     if v is None:
         return "NULL"
@@ -126,8 +150,11 @@ def esc_sql(v, dialect="mssql") -> str:
 
 class SQLWriter:
     def __init__(self, path: Path, table: str, columns: list,
-                 dialect="mssql", batch=BATCH):
+                 dialect="mssql", batch=BATCH, on_duplicate: str = ""):
         self.path, self.table, self.columns = path, table, columns
+        # Clause ajoutee a chaque INSERT MySQL (ex. "ON DUPLICATE KEY UPDATE ...") pour
+        # qu'un script puisse etre rejoue sans erreur de doublon.
+        self.on_duplicate = on_duplicate
         self.dialect, self.batch = dialect, batch
         self.buffer, self.total = [], 0
         self.f = open(path, "w", encoding="utf-8")
@@ -147,12 +174,15 @@ class SQLWriter:
         if not self.buffer:
             return
         cols = ", ".join(self.columns)
-        go = "GO" if self.dialect == "mssql" else ";"
         self.f.write(f"INSERT INTO {self.table} ({cols}) VALUES\n")
         lines = [f"    ({', '.join(esc_sql(v, self.dialect) for v in row)})"
                   for row in self.buffer]
         self.f.write(",\n".join(lines))
-        self.f.write(f";\n{go}\n\n")
+        if self.on_duplicate:
+            self.f.write(f"\n{self.on_duplicate}")
+        # SQL Server : separateur de lot GO. MySQL : le ';' final suffit
+        # (un ';' isole provoque l'erreur "No query specified").
+        self.f.write(";\nGO\n\n" if self.dialect == "mssql" else ";\n\n")
         self.total += len(self.buffer)
         self.buffer = []
 
@@ -183,14 +213,16 @@ def gen_beneficiaire() -> list:
         genre   = random.choice(["Homme", "Femme"])
 
         date_ins     = rand_date()
-        # Age au moment de l'inscription : entre AGE_MIN et AGE_MAX
-        age_inscr    = random.randint(AGE_MIN_BENEFICIAIRE, AGE_MAX_BENEFICIAIRE)
-        date_naiss   = date_naissance_pour_age_a_date(age_inscr, date_ins)
-        date_desact  = safe_add_years(date_naiss, 30)
+        # Age reel a l'inscription : 16 a 29 ans revolus. Le pass expire au 30e
+        # anniversaire, donc date_desactivation est toujours posterieure a l'inscription
+        # (et DATEDIFF(YEAR) reste dans [16, 30] pour chk_age_inscription).
+        age_inscr    = random.randint(AGE_MIN_BENEFICIAIRE, AGE_MAX_BENEFICIAIRE - 1)
+        date_naiss   = safe_add_years(date_ins, -age_inscr) - timedelta(days=random.randint(0, 364))
+        date_desact  = safe_add_years(date_naiss, AGE_MAX_BENEFICIAIRE)
 
-        # Statut pass : Actif si age actuel (a TODAY) <= 30, sinon Desactive
+        # Statut pass a la date de reference : Desactive des le 30e anniversaire
         age_actuel   = age_a_date(date_naiss, TODAY.date())
-        statut_pass  = "Actif" if age_actuel <= AGE_MAX_BENEFICIAIRE else "Desactive"
+        statut_pass  = "Actif" if date_desact > TODAY.date() else "Desactive"
 
         type_statut  = wc(TYPES_STATUT, TYPES_STATUT_POIDS)
         if type_statut == "Marocain":
@@ -218,7 +250,9 @@ def gen_beneficiaire() -> list:
 
         beneficiaires.append({
             "id": i, "cin": cin, "region": region["nom"], "ville": ville,
+            "nom": nom, "prenom": prenom, "genre": genre,
             "date_naissance": date_naiss, "date_inscription": date_ins,
+            "date_desactivation": date_desact,
             "age_actuel": age_actuel, "statut_pass": statut_pass,
         })
 
@@ -257,6 +291,13 @@ def gen_offre() -> list:
             "valeur": offre["valeur"],
             "unite": offre["unite"],
             "ville": offre["ville"],
+            "region": offre["region"],
+            # champs necessaires au calcul des soldes et des montants
+            "solde": offre.get("solde"),
+            "solde_mensuel": offre.get("solde_mensuel"),
+            "montant_a_debiter": offre.get("montant_a_debiter"),
+            "tarif_public": offre.get("tarif_public"),
+            "tarif_pass_jeunes": offre.get("tarif_pass_jeunes"),
         })
 
     w.close()
@@ -264,98 +305,130 @@ def gen_offre() -> list:
 
 
 # ══════════════════════════════════════════════════════════
-# 3. PASSJEUNES — Solde (uniquement pour beneficiaires au statut Actif)
+# 3-4. PASSJEUNES — Usage simule, Solde et Operation
 # ══════════════════════════════════════════════════════════
+#
+# Chaque beneficiaire recoit un profil d'usage :
+#   - une intensite (operations / mois) propre, avec saisonnalite ;
+#   - 1 a 3 categories preferees et une preference pour les offres de sa region ;
+#   - une periode d'usage qui va de l'inscription jusqu'a la desactivation du pass
+#     (30 ans) ou la fin de la periode simulee ;
+#   - pour une partie des jeunes ("churners"), un abandon a une date donnee, precede
+#     d'une baisse progressive de l'activite. Les jeunes peu actifs abandonnent plus.
+# Les beneficiaires desactives aujourd'hui ont donc bien un historique avant leurs 30 ans.
+#
+# Soldes : un credit annuel par couple (beneficiaire, offre a credit, annee) utilise.
+# Chaque operation debite `montant_a_debiter` ; une operation qui depasserait le credit
+# n'a pas lieu. credit_restant = credit_initial - somme des debits de l'annee.
 
-def gen_solde(beneficiaires: list, offres: list) -> list:
+def credit_annuel(offre: dict):
+    if offre.get("solde") is not None:
+        return float(offre["solde"])
+    if offre.get("solde_mensuel") is not None:
+        return float(offre["solde_mensuel"]) * 12
+    return None
+
+
+def montant_reduction(offre: dict, mois: int) -> float:
+    """Economie realisee par le jeune (prix public - prix Pass Jeunes)."""
+    tp, tpj = offre.get("tarif_public"), offre.get("tarif_pass_jeunes")
+    if tp is not None and tpj is not None and float(tp) > float(tpj):
+        return round(float(tp) - float(tpj), 2)
+    valeur, unite = offre.get("valeur"), offre.get("unite")
+    if offre["type_avantage"] == "Reduction" and valeur is not None and unite == "%":
+        return round(random.uniform(30, 150) * saison(mois) * float(valeur) / 100, 2)
+    if offre["type_avantage"] == "Tarif fixe" and valeur is not None and unite == "DH":
+        prix_public = float(valeur) * random.uniform(1.2, 2.0)
+        return round(prix_public - float(valeur), 2)
+    return round(random.uniform(20, 100) * saison(mois), 2)
+
+
+def simuler_usage(b: dict, offres: list) -> list:
+    """Renvoie la liste chronologique (date, offre) des operations d'un beneficiaire."""
+    debut = b["date_inscription"]
+    fin = min(b["date_desactivation"] - timedelta(days=1), DATE_MAX.date())
+    if fin < debut:
+        return []
+
+    intensite = random.lognormvariate(math.log(0.22), 0.6)        # operations / mois
+    p_abandon = min(0.75, max(0.15, 0.65 - 0.90 * intensite))
+    arret = None
+    if (fin - debut).days > 120 and random.random() < p_abandon:
+        arret = debut + timedelta(days=random.randint(60, (fin - debut).days))
+    fin_usage = min(fin, arret) if arret else fin
+    declin = random.randint(90, 240)                               # jours de baisse avant l'arret
+
+    categories = sorted({o["categorie"] for o in offres})
+    favorites = set(random.sample(categories, k=min(len(categories), random.randint(1, 3))))
+    region_b, ville_b = sans_accents(b["region"]), sans_accents(b["ville"])
+    poids = []
+    for o in offres:
+        w = 4.0 if o["categorie"] in favorites else 1.0
+        locale = sans_accents(o["region"]) in (region_b, "national") or sans_accents(o["ville"]) == ville_b
+        poids.append(w * (3.0 if locale else 0.4))
+
+    usage = []
+    mois_courant = date(debut.year, debut.month, 1)
+    while mois_courant <= fin_usage:
+        mois_suivant = date(mois_courant.year + mois_courant.month // 12, mois_courant.month % 12 + 1, 1)
+        d1, d2 = max(mois_courant, debut), min(mois_suivant - timedelta(days=1), fin_usage)
+        jours = (d2 - d1).days + 1
+        if jours > 0:
+            facteur = 1.0
+            if arret:
+                milieu = d1 + timedelta(days=jours // 2)
+                restant = (arret - milieu).days
+                if restant < declin:
+                    facteur = max(0.15, restant / declin)
+            n = poisson(intensite * saison(mois_courant.month) * facteur * jours / 30.0)
+            for _ in range(n):
+                d = d1 + timedelta(days=random.randint(0, jours - 1))
+                usage.append((d, random.choices(offres, weights=poids, k=1)[0]))
+        mois_courant = mois_suivant
+    usage.sort(key=lambda x: x[0])
+    return usage
+
+
+def gen_solde_operation(beneficiaires: list, offres: list):
+    operations = []                         # (benef, offre, cle_solde, date, montant, ville)
+    soldes = {}                             # (benef_id, offre_id, annee) -> dict
+
+    for b in tqdm(beneficiaires, desc="Usage"):
+        for d, offre in simuler_usage(b, offres):
+            cle = None
+            credit = credit_annuel(offre)
+            if credit is not None:
+                cle = (b["id"], offre["id"], d.year)
+                s = soldes.get(cle)
+                if s is None:
+                    s = soldes[cle] = {"credit_initial": credit, "credit_restant": credit,
+                                       "date_renouvellement": max(date(d.year, 1, 1), b["date_inscription"])}
+                debit = float(offre.get("montant_a_debiter") or 0)
+                if debit > s["credit_restant"]:
+                    continue                # credit epuise : l'operation n'a pas lieu
+                s["credit_restant"] = round(s["credit_restant"] - debit, 2)
+            ville = offre["ville"] if offre["region"] != "National" else b["ville"]
+            operations.append((b["id"], offre, cle, d, montant_reduction(offre, d.month), ville))
+
     w = SQLWriter(OUT_DIR / "03_passjeunes_solde.sql",
                   "dbo.Solde",
                   ["beneficiaire_id","offre_id","annee",
                    "credit_initial","credit_restant","date_renouvellement"],
                   dialect="mssql")
-
-    soldes, solde_id = [], 1
-    actifs = [b for b in beneficiaires if b["statut_pass"] == "Actif"]
-
-    # Only offers with credit/solde defined
-    offres_avec_solde = [o for o in offres if o.get("solde") is not None or o.get("solde_mensuel") is not None or o.get("montant_a_debiter") is not None]
-    if not offres_avec_solde:
-        offres_avec_solde = offres[:5]
-
-    for b in tqdm(actifs, desc="Solde"):
-        nb_offres  = random.randint(1, 3)
-        offres_used = random.sample(offres_avec_solde, min(nb_offres, len(offres_avec_solde)))
-        yr_start   = max(b["date_inscription"].year, min(ANNEES))
-
-        for offre in offres_used:
-            credit_init = float(offre.get("solde") or 500.00)
-            for annee in ANNEES:
-                if annee < yr_start:
-                    continue
-                credit_rest = round(random.uniform(0, credit_init), 2)
-                date_ren    = date(annee, 1, 1)
-
-                w.add((b["id"], offre["id"], annee, credit_init, credit_rest, date_ren))
-                soldes.append({"id": solde_id, "beneficiaire_id": b["id"],
-                               "offre_id": offre["id"], "annee": annee,
-                               "credit_rest": credit_rest, "ville": b["ville"]})
-                solde_id += 1
-
+    for solde_id, cle in enumerate(sorted(soldes), start=1):
+        s = soldes[cle]
+        s["id"] = solde_id
+        w.add((cle[0], cle[1], cle[2], s["credit_initial"], s["credit_restant"], s["date_renouvellement"]))
     w.close()
-    return soldes
 
-# ══════════════════════════════════════════════════════════
-# 4. PASSJEUNES — Operation (ex-Utilisation)
-# ══════════════════════════════════════════════════════════
-
-def gen_operation(soldes: list, offres: list, beneficiaires: list):
     w = SQLWriter(OUT_DIR / "04_passjeunes_operation.sql",
                   "dbo.Operation",
                   ["beneficiaire_id","offre_id","solde_id","categorie",
                    "date_operation","montant_reduction","ville"],
                   dialect="mssql")
-
-    def saison(m):
-        return {1:.7,2:.7,3:.9,4:1.0,5:1.1,6:1.3,
-                7:1.5,8:1.4,9:1.2,10:1.0,11:.8,12:.9}.get(m, 1.0)
-
-    # Index soldes by (beneficiaire_id, offre_id, annee)
-    solde_lookup = {(s["beneficiaire_id"], s["offre_id"], s["annee"]): s["id"] for s in soldes}
-
-    def montant_operation(offre, mois):
-        valeur = offre.get("valeur")
-        unite = offre.get("unite")
-        if offre["type_avantage"] == "Gratuite":
-            return 0.00
-        if offre["type_avantage"] == "Tarif fixe" and valeur is not None and unite == "DH":
-            return round(float(valeur), 2)
-        if offre["type_avantage"] == "Reduction" and valeur is not None and unite == "%":
-            base = random.uniform(30, 150) * saison(mois)
-            return round(base * float(valeur) / 100, 2)
-        return round(random.uniform(5, 50) * saison(mois), 2)
-
-    actifs = [b for b in beneficiaires if b["statut_pass"] == "Actif"]
-
-    for b in tqdm(actifs, desc="Operation"):
-        nb_ops = random.randint(2, 12)
-        for _ in range(nb_ops):
-            annee = random.choice(ANNEES)
-            if annee < b["date_inscription"].year:
-                annee = b["date_inscription"].year
-            mois, jour = random.randint(1, 12), random.randint(1, 28)
-            try:
-                d = date(annee, mois, jour)
-            except ValueError:
-                d = date(annee, mois, 1)
-            if d < b["date_inscription"] or d > DATE_MAX.date():
-                continue
-
-            offre = random.choice(offres)
-            solde_id = solde_lookup.get((b["id"], offre["id"], annee))
-            montant = montant_operation(offre, mois)
-            ville = offre["ville"] if offre["ville"] not in ("National", "Multi-villes", "Tout le Maroc") else b["ville"]
-            w.add((b["id"], offre["id"], solde_id, offre["categorie"], d, montant, ville))
-
+    for benef_id, offre, cle, d, montant, ville in operations:
+        solde_id = soldes[cle]["id"] if cle else None
+        w.add((benef_id, offre["id"], solde_id, offre["categorie"], d, montant, ville))
     w.close()
 
 # ══════════════════════════════════════════════════════════
@@ -370,20 +443,27 @@ def gen_motatawi3(beneficiaires: list):
                    "statut_dossier","statut"],
                   dialect="mssql")
 
+    # 18-22 ans au moment de l'inscription (le pass est forcement actif a cette date)
     eligibles = [b for b in beneficiaires
                  if AGE_MIN_MOTATAWI3 <= age_a_date(b["date_naissance"], b["date_inscription"]) <= AGE_MAX_MOTATAWI3
-                 and b["statut_pass"] == "Actif"]
+                 and str(b["date_inscription"].year) in EDITIONS_MOTATAWI3]
 
     inscrits = random.sample(eligibles, int(len(eligibles) * 0.15))
     used_codes = set()
 
     for b in tqdm(inscrits, desc="Motatawi3"):
-        edition   = random.choice(EDITIONS_MOTATAWI3)
+        date_ins  = b["date_inscription"]
+        edition   = str(date_ins.year)                 # edition = annee d'inscription
         domaine   = random.choice(DOMAINES_VOLONTARIAT)
         niveau    = wc(NIVEAUX_ETUDES, NIVEAUX_ETUDES_POIDS)
         statut_d  = wc(STATUTS_DOSSIER, STATUTS_DOSSIER_POIDS)
         statut    = wc(STATUTS_MOTATAWI3, STATUTS_MOTATAWI3_POIDS)
-        date_ins  = b["date_inscription"]
+        # Le statut suit le dossier : en attente -> Actif ; rejete -> Termine (dossier clos,
+        # pas un volontaire actif) ; valide -> Actif (en mission) ou Termine (mission finie).
+        if statut_d in ("Soumis", "En_Cours"):
+            statut = "Actif"
+        elif statut_d == "Rejete":
+            statut = "Termine"
         date_dep  = date_ins + timedelta(days=random.randint(1, 30))
 
         while True:
@@ -400,6 +480,20 @@ def gen_motatawi3(beneficiaires: list):
 # ══════════════════════════════════════════════════════════
 # 6. JAM3IYA — Maison_Jeunes
 # ══════════════════════════════════════════════════════════
+
+def gen_cin_miroir(beneficiaires: list):
+    """
+    Table miroir des CIN valides (voir Db queries/fk_validation_cin_trigger.sql).
+    A executer apres l'installation du trigger et avant 08_jam3iya_personne_association.sql,
+    sinon le trigger rejette les personnes liees a un beneficiaire.
+    """
+    w = SQLWriter(OUT_DIR / "00_jam3iya_cin_beneficiaires_valides.sql",
+                  "cin_beneficiaires_valides", ["cin"], dialect="mysql",
+                  on_duplicate="ON DUPLICATE KEY UPDATE date_sync = CURRENT_TIMESTAMP")
+    for b in beneficiaires:
+        w.add((b["cin"],))
+    w.close()
+
 
 def gen_maison_jeunes() -> list:
     w = SQLWriter(OUT_DIR / "06_jam3iya_maison_jeunes.sql",
@@ -463,7 +557,7 @@ def gen_association(maisons: list) -> list:
 
         associations.append({"id": i, "statut": statut,
                               "region": maison["region"], "ville": maison["ville"],
-                              "maison_id": maison["id"]})
+                              "maison_id": maison["id"], "date_creation": d_crea})
 
     w.close()
     return associations
@@ -481,37 +575,44 @@ def gen_personne_association(associations: list, beneficiaires: list):
                   dialect="mysql")
 
     liaisons_possibles = random.sample(beneficiaires, int(len(beneficiaires) * 0.20))
-    cin_iter = iter(liaisons_possibles)
 
     bureau_roles = ["President", "Vice_President", "Tresorier", "Secretaire"]
+
+    def personne(assoc: dict):
+        """
+        Renvoie (cin, nom, prenom, genre, date_debut). Une personne sur cinq est un jeune
+        du Pass Jeunes : elle garde alors son identite (CIN, nom, prenom, genre) et entre
+        dans l'association pendant que son pass est valide, apres la creation de l'association.
+        """
+        debut_min = max(DATE_MIN.date(), assoc["date_creation"])
+        if random.random() < 0.20:
+            for _ in range(20):
+                if not liaisons_possibles:
+                    break
+                b = liaisons_possibles.pop()
+                d1 = max(debut_min, b["date_inscription"])
+                d2 = min(DATE_MAX.date(), b["date_desactivation"] - timedelta(days=1))
+                if d1 <= d2:
+                    d_debut = d1 + timedelta(days=random.randint(0, (d2 - d1).days))
+                    return b["cin"], b["nom"], b["prenom"], b["genre"], d_debut
+        genre = random.choice(["Homme", "Femme"])
+        prenom, nom = prenom_nom_aleatoire(genre, random)
+        d_debut = debut_min + timedelta(days=random.randint(0, (DATE_MAX.date() - debut_min).days))
+        return None, nom, prenom, genre, d_debut
 
     for assoc in tqdm(associations, desc="Personne_Association"):
         # Bureau members (1 of each role)
         for role in bureau_roles:
-            genre  = random.choice(["Homme", "Femme"])
-            prenom, nom = prenom_nom_aleatoire(genre, random)
-            d_debut = rand_date()
+            cin, nom, prenom, genre, d_debut = personne(assoc)
             statut  = "Actif" if random.random() > 0.1 else "Inactif"
-            cin = None
-            if random.random() < 0.20:
-                try: cin = next(cin_iter)["cin"]
-                except StopIteration: cin = None
-
             w.add((assoc["id"], None, cin, nom, prenom, genre,
                    "Membre_Bureau", role, None, d_debut, statut))
 
         # 1-2 Animateurs per association
         for _ in range(random.randint(1, 2)):
-            genre  = random.choice(["Homme", "Femme"])
-            prenom, nom = prenom_nom_aleatoire(genre, random)
-            d_debut = rand_date()
+            cin, nom, prenom, genre, d_debut = personne(assoc)
             statut  = "Actif" if random.random() > 0.1 else "Inactif"
             specialite = random.choice(SPECIALITES_ANIMATEUR)
-            cin = None
-            if random.random() < 0.20:
-                try: cin = next(cin_iter)["cin"]
-                except StopIteration: cin = None
-
             w.add((assoc["id"], assoc["maison_id"], cin, nom, prenom, genre,
                    "Animateur", "Animateur", specialite, d_debut, statut))
 
@@ -623,11 +724,11 @@ def main():
     print("--- PassJeunesDB (SQL Server) ---")
     beneficiaires = gen_beneficiaire()
     offres        = gen_offre()
-    soldes        = gen_solde(beneficiaires, offres)
-    gen_operation(soldes, offres, beneficiaires)
+    gen_solde_operation(beneficiaires, offres)
     gen_motatawi3(beneficiaires)
 
     print("\n--- jam3iya_db (MySQL) ---")
+    gen_cin_miroir(beneficiaires)
     maisons       = gen_maison_jeunes()
     associations  = gen_association(maisons)
     gen_personne_association(associations, beneficiaires)

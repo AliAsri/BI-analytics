@@ -1,46 +1,32 @@
 ======================================================================
-PREDICTION DU CHURN - RESULTATS OPTIMISES v2
-Projet MJCC - Pass Jeunes
+PREDICTION DU CHURN - Pass Jeunes (Projet MJCC)
 ======================================================================
 
-Date de reference (cutoff) : 2024-06-30
-Dataset : 10,000 beneficiaires
-Churned : 4,275 (42.8%)
-Actifs  : 5,725 (57.2%)
-Features : 38
+Definition : aucune operation dans les 6 mois qui suivent la date de coupure.
+Apprentissage : coupure 2023-12-31 - 6,397 beneficiaires, churn 49.3%
+Test hors periode : coupure 2024-06-30 - 7,329 beneficiaires, churn 50.9%
+Variables : 32
 
-OPTIMISATIONS APPLIQUEES:
-  - Feature Engineering avance (RFM, tendances, interactions)
-  - SMOTE oversampling pour equilibrer les classes
-  - One-Hot Encoding + StandardScaler
-  - 5 modeles : LR, RF, GB, XGBoost, Stacking
+VALIDATION CROISEE 5 PLIS (jeu d'apprentissage, SMOTE dans chaque pli) :
+  Logistic Regression              AUC 0.7690 (+/- 0.0093)  F1 0.6649 (+/- 0.0091)  PR-AUC 0.7811
+  Random Forest                    AUC 0.7633 (+/- 0.0082)  F1 0.6567 (+/- 0.0074)  PR-AUC 0.7721
+  Gradient Boosting                AUC 0.7613 (+/- 0.0088)  F1 0.6588 (+/- 0.0131)  PR-AUC 0.7735
+  XGBoost                          AUC 0.7544 (+/- 0.0081)  F1 0.6522 (+/- 0.0107)  PR-AUC 0.7683
+  Stacking (RF+GB+XGB, meta LR)    AUC 0.7638 (+/- 0.0084)  F1 0.6598 (+/- 0.0114)  PR-AUC 0.7738
 
-RESULTATS:
+MODELE RETENU : Logistic Regression (meilleure AUC en validation croisee)
+Seuil de decision : 0.3630 (meilleur F1 hors-pli sur l'apprentissage)
 
-  Logistic Regression:
-    Accuracy=0.6655  Precision=0.6336  Recall=0.5158  F1=0.5687  AUC=0.7174
+TEST HORS PERIODE (evalue une seule fois) :
+  AUC 0.8100 | PR-AUC 0.8217 | F1 0.7446 | Precision 0.6457 | Rappel 0.8792 | Accuracy 0.6929
+  Reference naive (score = recence) : AUC 0.7807
 
-  Random Forest:
-    Accuracy=0.6915  Precision=0.6570  Recall=0.5825  F1=0.6175  AUC=0.7672
-
-  Gradient Boosting:
-    Accuracy=0.6880  Precision=0.6542  Recall=0.5731  F1=0.6110  AUC=0.7602
-
-  XGBoost:
-    Accuracy=0.6725  Precision=0.6292  Recall=0.5696  F1=0.5979  AUC=0.7521
-
-  Stacking Ensemble:
-    Accuracy=0.6835  Precision=0.6350  Recall=0.6105  F1=0.6225  AUC=0.7691
-
-MEILLEUR MODELE : Stacking Ensemble (F1=0.6225)
-Cross-Validation F1 (5-fold) : 0.5532 (+/- 0.0208)
-
-RAPPORT DE CLASSIFICATION:
+RAPPORT DE CLASSIFICATION (test) :
               precision    recall  f1-score   support
 
-       Actif       0.72      0.74      0.73      1145
-      Churne       0.64      0.61      0.62       855
+       Actif       0.80      0.50      0.61      3597
+      Churne       0.65      0.88      0.74      3732
 
-    accuracy                           0.68      2000
-   macro avg       0.68      0.67      0.68      2000
-weighted avg       0.68      0.68      0.68      2000
+    accuracy                           0.69      7329
+   macro avg       0.72      0.69      0.68      7329
+weighted avg       0.72      0.69      0.68      7329
