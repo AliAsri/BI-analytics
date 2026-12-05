@@ -11,6 +11,7 @@ Pipeline complet :
     - Intégration vers SQL Server, SSAS et Power BI
 """
 
+import os
 import subprocess
 import warnings
 from pathlib import Path

@@ -3067,7 +3067,13 @@ FROM (
     ISNULL(r.budget_consomme, 0) AS budget_consomme,
     DATEDIFF(DAY, a.date_debut, a.date_fin) AS duree_jours
 FROM dbo.stg_jam3iya_activite a
-LEFT JOIN dbo.stg_jam3iya_rapport_activite r ON a.id = r.activite_id
+-- activite_id n'est pas unique dans rapport_activite : on garde le dernier rapport envoye.
+OUTER APPLY (
+    SELECT TOP 1 ra.nb_participants, ra.taux_satisfaction, ra.budget_consomme
+    FROM dbo.stg_jam3iya_rapport_activite ra
+    WHERE ra.activite_id = a.id
+    ORDER BY ra.date_envoi DESC, ra.id DESC
+) r
 INNER JOIN DWH_MJCC.dbo.dim_association da ON a.association_id = da.source_id
 INNER JOIN DWH_MJCC.dbo.dim_maison_jeunes dm ON a.maison_jeunes_id = dm.source_id
 INNER JOIN dbo.stg_jam3iya_maison_jeunes m_stg ON a.maison_jeunes_id = m_stg.id
@@ -3634,7 +3640,7 @@ INNER JOIN DWH_MJCC.dbo.dim_region dr ON m_stg.ville = dr.ville AND m_stg.region
                       UITypeEditor="Microsoft.DataTransformationServices.Controls.ModalMultilineStringEditor">SELECT 
     m.id AS source_id,
     CAST(CONVERT(VARCHAR(8), m.date_inscription, 112) AS INT) AS temps_id,
-    ISNULL(dr.region_id, (SELECT TOP 1 region_id FROM DWH_MJCC.dbo.dim_region)) AS region_id,
+    ISNULL(dr.region_id, (SELECT MIN(region_id) FROM DWH_MJCC.dbo.dim_region)) AS region_id,
     db.beneficiaire_id,
     m.edition,
     m.domaine_volontariat,
@@ -3643,7 +3649,15 @@ INNER JOIN DWH_MJCC.dbo.dim_region dr ON m_stg.ville = dr.ville AND m_stg.region
     m.statut
 FROM dbo.stg_passjeunes_motatawi3 m
 INNER JOIN DWH_MJCC.dbo.dim_beneficiaire db ON m.beneficiaire_id = db.source_id
-LEFT JOIN DWH_MJCC.dbo.dim_region dr ON m.region = dr.region</property>
+LEFT JOIN dbo.stg_passjeunes_beneficiaire sb ON sb.id = m.beneficiaire_id
+-- dim_region est au grain (ville, region) : une seule ligne par inscription,
+-- en priorite la ville du beneficiaire dans la region de l'inscription.
+OUTER APPLY (
+    SELECT TOP 1 r.region_id
+    FROM DWH_MJCC.dbo.dim_region r
+    WHERE r.region = m.region
+    ORDER BY CASE WHEN r.ville = sb.ville THEN 0 ELSE 1 END, r.region_id
+) dr</property>
                     <property
                       dataType="System.String"
                       description="The variable that contains the SQL command to be executed."
@@ -4119,13 +4133,23 @@ LEFT JOIN DWH_MJCC.dbo.dim_region dr ON m.region = dr.region</property>
     CAST(CONVERT(VARCHAR(8), o.date_operation, 112) AS INT) AS temps_id,
     db.beneficiaire_id,
     do.offre_id,
-    ISNULL(dr.region_id, (SELECT TOP 1 region_id FROM DWH_MJCC.dbo.dim_region)) AS region_id,
+    ISNULL(dr.region_id, (SELECT MIN(region_id) FROM DWH_MJCC.dbo.dim_region)) AS region_id,
     o.montant_reduction,
     1 AS nb_operations
 FROM dbo.stg_passjeunes_operation o
 INNER JOIN DWH_MJCC.dbo.dim_beneficiaire db ON o.beneficiaire_id = db.source_id
 INNER JOIN DWH_MJCC.dbo.dim_offre do ON o.offre_id = do.source_id
-LEFT JOIN DWH_MJCC.dbo.dim_region dr ON o.ville = dr.ville</property>
+LEFT JOIN dbo.stg_passjeunes_beneficiaire sb ON sb.id = o.beneficiaire_id
+-- Une meme ville existe sous plusieurs regions (ex. region 'National' des offres) :
+-- une seule ligne par operation, region de l'offre puis region du beneficiaire.
+OUTER APPLY (
+    SELECT TOP 1 r.region_id
+    FROM DWH_MJCC.dbo.dim_region r
+    WHERE r.ville = o.ville
+    ORDER BY CASE WHEN r.region = do.region_offre THEN 0
+                  WHEN r.region = sb.region THEN 1
+                  ELSE 2 END, r.region_id
+) dr</property>
                     <property
                       dataType="System.String"
                       description="The variable that contains the SQL command to be executed."
