@@ -1,362 +1,421 @@
 """
 ETL Pipeline Execution Script.
 
-This module executes the full data warehouse ETL process. It connects to the 
-SQL Server database, drops/creates schemas if needed, populates the staging 
-area from the source databases, and then loads data into the dimensions and 
-fact tables of the Data Warehouse (DWH_MJCC).
+Alternative Python au projet SSIS (etl_dwh/SSIS/ETL_MJCC) :
+  1. (re)cree STAGING_MJCC et DWH_MJCC a partir des scripts de `etl_dwh/db/Db queries`
+     (les tables sont supprimees puis recreees : le chargement est complet et rejouable) ;
+  2. alimente le staging depuis PassJeunesDB (meme instance SQL Server) et depuis les
+     scripts Jam3iya generes (`etl_dwh/db/source_data_sql/scripts_sql/06..11`) ;
+  3. charge les dimensions puis les faits de DWH_MJCC ;
+  4. controle que chaque table de faits a le meme nombre de lignes que sa source.
+
+Toute erreur SQL interrompt le pipeline (aucune erreur n'est ignoree) et le chargement
+staging -> DWH est execute dans une seule transaction : en cas d'echec, rien n'est valide.
+
+Configuration (variables d'environnement, facultatives) :
+  MJCC_SQL_SERVER  instance SQL Server   (defaut : localhost)
+  MJCC_ODBC_DRIVER pilote ODBC           (defaut : ODBC Driver 17 for SQL Server)
 """
 
+import os
 import re
+import sys
 from pathlib import Path
 
 import pyodbc
 
+# Chemins resolus a partir de l'emplacement de ce fichier (etl_dwh/)
+ETL_DIR = Path(__file__).resolve().parent
+DB_QUERIES_DIR = ETL_DIR / "db" / "Db queries"
+SCRIPTS_DIR = ETL_DIR / "db" / "source_data_sql" / "scripts_sql"
 
-def main():
+# Script genere -> (table MySQL d'origine, table staging)
+JAM3IYA_TABLES = [
+    ("06_jam3iya_maison_jeunes.sql", "maison_jeunes", "dbo.stg_jam3iya_maison_jeunes"),
+    ("07_jam3iya_association.sql", "association", "dbo.stg_jam3iya_association"),
+    ("08_jam3iya_personne_association.sql", "personne_association", "dbo.stg_jam3iya_personne_association"),
+    ("09_jam3iya_colonie_vacances.sql", "colonie_vacances", "dbo.stg_jam3iya_colonie_vacances"),
+    ("10_jam3iya_activite.sql", "activite", "dbo.stg_jam3iya_activite"),
+    ("11_jam3iya_rapport_activite.sql", "rapport_activite", "dbo.stg_jam3iya_rapport_activite"),
+]
+
+PASSJEUNES_TABLES = [
+    ("Beneficiaire", "dbo.stg_passjeunes_beneficiaire"),
+    ("Offre", "dbo.stg_passjeunes_offre"),
+    ("Solde", "dbo.stg_passjeunes_solde"),
+    ("Operation", "dbo.stg_passjeunes_operation"),
+    ("Motatawi3", "dbo.stg_passjeunes_motatawi3"),
+]
+
+# Separateur de lots T-SQL : une ligne contenant uniquement GO
+GO_SEPARATOR = re.compile(r"^\s*GO\s*;?\s*$", re.IGNORECASE | re.MULTILINE)
+
+# Une ligne de valeurs des scripts generes : "    (...)," ou "    (...);"
+VALUES_ROW = re.compile(r"^\s*\((?P<body>.*)\)\s*(?P<end>[,;])\s*$")
+INSERT_HEADER = re.compile(r"^INSERT INTO\s+(?P<table>\w+)\s*\((?P<cols>[^)]*)\)\s*VALUES\s*$", re.IGNORECASE)
+
+
+def build_connection_string() -> str:
+    """Connexion Windows (Trusted Connection) : aucun mot de passe dans le code."""
+    server = os.environ.get("MJCC_SQL_SERVER", "localhost")
+    driver = os.environ.get("MJCC_ODBC_DRIVER", "ODBC Driver 17 for SQL Server")
+    return f"Driver={{{driver}}};Server={server};Database=master;Trusted_Connection=yes;"
+
+
+def require_file(path: Path) -> Path:
+    if not path.is_file():
+        raise FileNotFoundError(f"Fichier introuvable : {path}")
+    return path
+
+
+def run_sql_script(cursor, path: Path) -> None:
+    """Execute un script T-SQL lot par lot (separateur GO). Toute erreur est remontee."""
+    sql_text = require_file(path).read_text(encoding="utf-8-sig")
+    for i, batch in enumerate(GO_SEPARATOR.split(sql_text), start=1):
+        if batch.strip():
+            try:
+                cursor.execute(batch)
+                while cursor.nextset():
+                    pass
+            except pyodbc.Error as exc:
+                raise RuntimeError(f"{path.name}, lot {i} : {exc}") from exc
+
+
+def load_jam3iya_script(cursor, path: Path, src_table: str, stg_table: str) -> int:
     """
-    Main function to execute the full ETL pipeline.
-    Connects to SQL Server using a trusted connection (no hardcoded passwords) 
-    and orchestrates the staging and DWH population steps.
+    Charge un script MySQL genere dans sa table staging.
+
+    Les scripts n'ont pas de colonne `id` (AUTO_INCREMENT cote MySQL), alors que les
+    tables staging en exigent une. On rejoue donc la numerotation MySQL : 1, 2, 3...
+    dans l'ordre du fichier, ce qui preserve les references entre tables
+    (association.maison_jeunes_id, activite.association_id, ...).
     """
-    # Connect to SQL Server (Trusted Connection, no raw password)
-    conn_str = (
-        "Driver={ODBC Driver 17 for SQL Server};"
-        "Server=localhost;"
-        "Database=master;"
-        "Trusted_Connection=yes;"
-    )
-    conn = pyodbc.connect(conn_str, autocommit=True)
+    next_id = 1
+    header = None
+    rows: list[str] = []
+
+    def flush() -> None:
+        if rows:
+            cursor.execute(f"INSERT INTO {stg_table} (id, {header}) VALUES\n" + ",\n".join(rows) + ";")
+            rows.clear()
+
+    for line_no, line in enumerate(require_file(path).read_text(encoding="utf-8-sig").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped == ";" or stripped.startswith("--") or stripped.upper().startswith("USE "):
+            continue
+        m_header = INSERT_HEADER.match(stripped)
+        if m_header:
+            if m_header.group("table").lower() != src_table:
+                raise ValueError(f"{path.name}:{line_no} : table inattendue {m_header.group('table')}")
+            flush()
+            header = m_header.group("cols").strip()
+            continue
+        m_row = VALUES_ROW.match(line)
+        if not m_row or header is None:
+            raise ValueError(f"{path.name}:{line_no} : ligne non reconnue")
+        rows.append(f"({next_id}, {m_row.group('body')})")
+        next_id += 1
+        if m_row.group("end") == ";":
+            flush()
+
+    flush()
+    return next_id - 1
+
+
+# ---------------------------------------------------------------------------
+#  Requetes de chargement DWH
+# ---------------------------------------------------------------------------
+
+SQL_DIM_REGION = """
+INSERT INTO dbo.dim_region (ville, region, zone_geo)
+SELECT DISTINCT
+    ville,
+    region,
+    CASE
+        WHEN region IN (N'Tanger-Tetouan-Al Hoceima', N'Rabat-Sale-Kenitra', N'Fes-Meknes', N'Oriental') THEN N'Nord'
+        WHEN region IN (N'Casablanca-Settat', N'Marrakech-Safi', N'Beni Mellal-Khénifra', N'Draa-Tafilalet') THEN N'Centre'
+        WHEN region IN (N'Souss-Massa', N'Guelmim-Oued Noun') THEN N'Sud'
+        ELSE N'Sahara'
+    END AS zone_geo
+FROM (
+    SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND region IS NOT NULL
+    UNION
+    SELECT ville, region FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND region IS NOT NULL
+    UNION
+    SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND region IS NOT NULL
+) AS v;
+"""
+
+SQL_DIM_BENEFICIAIRE = """
+INSERT INTO dbo.dim_beneficiaire (
+    source_id, cin, nom, prenom, genre, date_naissance,
+    nationalite, type_statut, en_situation_handicap, statut_pass,
+    tranche_age, date_inscription
+)
+SELECT
+    id AS source_id, cin, nom, prenom, genre, date_naissance,
+    nationalite, type_statut, en_situation_handicap, statut_pass,
+    CASE
+        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 16 AND 18 THEN N'16-18'
+        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 19 AND 22 THEN N'19-22'
+        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 23 AND 25 THEN N'23-25'
+        ELSE N'26-30'
+    END AS tranche_age,
+    date_inscription
+FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire;
+"""
+
+SQL_DIM_OFFRE = """
+INSERT INTO dbo.dim_offre (
+    source_id, nom_partenaire, secteur, categorie, nom_offre,
+    description, conditions, type_avantage, valeur_avantage, unite_avantage,
+    tarif_pass_jeunes, tarif_public, montant_a_debiter, montant_a_payer,
+    solde_initial, solde_mensuel, ville_offre, region_offre, actif
+)
+SELECT
+    id AS source_id,
+    ISNULL(nom_partenaire, N'Non precise') AS nom_partenaire,
+    categorie AS secteur,
+    categorie,
+    nom_offre,
+    description,
+    conditions,
+    type_avantage,
+    valeur_avantage,
+    unite_avantage,
+    tarif_pass_jeunes,
+    tarif_public,
+    montant_a_debiter,
+    montant_a_payer,
+    solde_initial,
+    solde_mensuel,
+    ville AS ville_offre,
+    region AS region_offre,
+    actif
+FROM STAGING_MJCC.dbo.stg_passjeunes_offre;
+"""
+
+SQL_DIM_ASSOCIATION = """
+INSERT INTO dbo.dim_association (
+    source_id, nom, type, domaine_activite, statut, nb_membres, date_creation
+)
+SELECT
+    id AS source_id, nom, type, domaine_activite, statut, nb_membres, date_creation
+FROM STAGING_MJCC.dbo.stg_jam3iya_association;
+"""
+
+SQL_DIM_MAISON = """
+INSERT INTO dbo.dim_maison_jeunes (
+    source_id, nom, capacite_accueil, statut, date_ouverture
+)
+SELECT
+    id AS source_id, nom, capacite_accueil, statut, date_ouverture
+FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes;
+"""
+
+# dim_region est au grain (ville, region) : chaque fait doit pointer vers UNE seule ligne.
+# Les OUTER APPLY ... TOP 1 garantissent une ligne de fait par ligne source (pas de fan-out).
+
+SQL_FAIT_OPERATIONS = """
+INSERT INTO dbo.fait_operations (
+    source_id, temps_id, region_id, beneficiaire_id, offre_id, montant_reduction, nb_operations
+)
+SELECT
+    o.id AS source_id,
+    ISNULL(t.temps_id, 20210101) AS temps_id,
+    ISNULL(r.region_id, (SELECT MIN(region_id) FROM dbo.dim_region)) AS region_id,
+    b.beneficiaire_id,
+    f.offre_id,
+    o.montant_reduction,
+    1 AS nb_operations
+FROM STAGING_MJCC.dbo.stg_passjeunes_operation o
+JOIN dbo.dim_beneficiaire b ON b.source_id = o.beneficiaire_id
+JOIN dbo.dim_offre f ON f.source_id = o.offre_id
+LEFT JOIN STAGING_MJCC.dbo.stg_passjeunes_beneficiaire sb ON sb.id = o.beneficiaire_id
+LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(o.date_operation AS DATE)
+-- Une meme ville peut exister sous plusieurs regions (ex. region 'National' des offres) :
+-- on retient la region de l'offre, sinon celle du beneficiaire.
+OUTER APPLY (
+    SELECT TOP 1 dr.region_id
+    FROM dbo.dim_region dr
+    WHERE dr.ville = o.ville
+    ORDER BY CASE WHEN dr.region = f.region_offre THEN 0
+                  WHEN dr.region = sb.region THEN 1
+                  ELSE 2 END, dr.region_id
+) r;
+"""
+
+SQL_FAIT_SOLDE = """
+INSERT INTO dbo.fait_solde (
+    source_id, temps_id, beneficiaire_id, offre_id, annee, credit_initial, credit_restant
+)
+SELECT
+    s.id AS source_id,
+    ISNULL(t.temps_id, 20210101) AS temps_id,
+    b.beneficiaire_id,
+    f.offre_id,
+    s.annee,
+    s.credit_initial,
+    s.credit_restant
+FROM STAGING_MJCC.dbo.stg_passjeunes_solde s
+JOIN dbo.dim_beneficiaire b ON b.source_id = s.beneficiaire_id
+JOIN dbo.dim_offre f ON f.source_id = s.offre_id
+LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(s.date_renouvellement AS DATE);
+"""
+
+SQL_FAIT_ACTIVITES = """
+INSERT INTO dbo.fait_activites (
+    source_id, temps_id, region_id, association_id, maison_id,
+    type_activite, statut, budget, nb_participants, taux_satisfaction, budget_consomme, duree_jours
+)
+SELECT
+    a.id AS source_id,
+    ISNULL(t.temps_id, 20210101) AS temps_id,
+    ISNULL(r.region_id, (SELECT MIN(region_id) FROM dbo.dim_region)) AS region_id,
+    assoc.association_id,
+    m.maison_id,
+    a.type_activite,
+    a.statut,
+    a.budget,
+    ISNULL(rap.nb_participants, 0) AS nb_participants,
+    ISNULL(rap.taux_satisfaction, 0) AS taux_satisfaction,
+    ISNULL(rap.budget_consomme, 0) AS budget_consomme,
+    ISNULL(DATEDIFF(DAY, a.date_debut, a.date_fin), 1) AS duree_jours
+FROM STAGING_MJCC.dbo.stg_jam3iya_activite a
+JOIN dbo.dim_association assoc ON assoc.source_id = a.association_id
+JOIN dbo.dim_maison_jeunes m ON m.source_id = a.maison_jeunes_id
+-- activite_id n'est pas unique dans rapport_activite : on garde le dernier rapport envoye.
+OUTER APPLY (
+    SELECT TOP 1 ra.nb_participants, ra.taux_satisfaction, ra.budget_consomme
+    FROM STAGING_MJCC.dbo.stg_jam3iya_rapport_activite ra
+    WHERE ra.activite_id = a.id
+    ORDER BY ra.date_envoi DESC, ra.id DESC
+) rap
+LEFT JOIN STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes stg_m ON stg_m.id = a.maison_jeunes_id
+LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(a.date_debut AS DATE)
+LEFT JOIN dbo.dim_region r ON r.ville = stg_m.ville AND r.region = stg_m.region;
+"""
+
+SQL_FAIT_MOTATAWI3 = """
+INSERT INTO dbo.fait_motatawi3 (
+    source_id, temps_id, region_id, beneficiaire_id,
+    edition, domaine_volontariat, niveau_etudes, statut_dossier, statut
+)
+SELECT
+    m.id AS source_id,
+    ISNULL(t.temps_id, 20210101) AS temps_id,
+    ISNULL(r.region_id, (SELECT MIN(region_id) FROM dbo.dim_region)) AS region_id,
+    b.beneficiaire_id,
+    m.edition,
+    m.domaine_volontariat,
+    m.niveau_etudes,
+    m.statut_dossier,
+    m.statut
+FROM STAGING_MJCC.dbo.stg_passjeunes_motatawi3 m
+JOIN dbo.dim_beneficiaire b ON b.source_id = m.beneficiaire_id
+LEFT JOIN STAGING_MJCC.dbo.stg_passjeunes_beneficiaire sb ON sb.id = m.beneficiaire_id
+LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(m.date_inscription AS DATE)
+-- La source ne donne que la region : on prend la ville du beneficiaire dans cette region.
+OUTER APPLY (
+    SELECT TOP 1 dr.region_id
+    FROM dbo.dim_region dr
+    WHERE dr.region = m.region
+    ORDER BY CASE WHEN dr.ville = sb.ville THEN 0 ELSE 1 END, dr.region_id
+) r;
+"""
+
+DWH_STEPS = [
+    ("dim_region", SQL_DIM_REGION),
+    ("dim_beneficiaire", SQL_DIM_BENEFICIAIRE),
+    ("dim_offre", SQL_DIM_OFFRE),
+    ("dim_association", SQL_DIM_ASSOCIATION),
+    ("dim_maison_jeunes", SQL_DIM_MAISON),
+    ("fait_operations", SQL_FAIT_OPERATIONS),
+    ("fait_solde", SQL_FAIT_SOLDE),
+    ("fait_activites", SQL_FAIT_ACTIVITES),
+    ("fait_motatawi3", SQL_FAIT_MOTATAWI3),
+]
+
+# Chaque fait doit avoir exactement une ligne par ligne source rattachee a ses dimensions.
+FACT_CHECKS = [
+    ("fait_operations", """
+        SELECT COUNT(*) FROM STAGING_MJCC.dbo.stg_passjeunes_operation o
+        WHERE EXISTS (SELECT 1 FROM dbo.dim_beneficiaire b WHERE b.source_id = o.beneficiaire_id)
+          AND EXISTS (SELECT 1 FROM dbo.dim_offre f WHERE f.source_id = o.offre_id)"""),
+    ("fait_solde", """
+        SELECT COUNT(*) FROM STAGING_MJCC.dbo.stg_passjeunes_solde s
+        WHERE EXISTS (SELECT 1 FROM dbo.dim_beneficiaire b WHERE b.source_id = s.beneficiaire_id)
+          AND EXISTS (SELECT 1 FROM dbo.dim_offre f WHERE f.source_id = s.offre_id)"""),
+    ("fait_activites", """
+        SELECT COUNT(*) FROM STAGING_MJCC.dbo.stg_jam3iya_activite a
+        WHERE EXISTS (SELECT 1 FROM dbo.dim_association x WHERE x.source_id = a.association_id)
+          AND EXISTS (SELECT 1 FROM dbo.dim_maison_jeunes y WHERE y.source_id = a.maison_jeunes_id)"""),
+    ("fait_motatawi3", """
+        SELECT COUNT(*) FROM STAGING_MJCC.dbo.stg_passjeunes_motatawi3 m
+        WHERE EXISTS (SELECT 1 FROM dbo.dim_beneficiaire b WHERE b.source_id = m.beneficiaire_id)"""),
+]
+
+
+def main() -> int:
+    conn = pyodbc.connect(build_connection_string(), autocommit=True)
     cursor = conn.cursor()
 
     print("=" * 60)
     print("  EXECUTING AUTOMATED PIPELINE: STAGING -> DWH")
     print("=" * 60)
 
-    # Base paths
-    project_root = Path("c:/Users/moali/OneDrive/Desktop/Projet MJCC")
-    db_queries_dir = project_root / "db" / "Db queries"
-    scripts_dir = project_root / "etl_dwh" / "db" / "source_data_sql" / "scripts_sql"
-
-    # Step 1: Ensure STAGING and DWH databases exist and schemas are loaded
-    schema_stg_path = db_queries_dir / "schema_staging.sql"
-    if schema_stg_path.exists():
-        with open(schema_stg_path, "r", encoding="utf-8") as f:
-            sql_stg = f.read()
-
-        for batch in sql_stg.split("GO"):
-            b = batch.strip()
-            if b:
-                try:
-                    cursor.execute(b)
-                except pyodbc.Error:
-                    pass
-
+    # Etape 1 : schemas (DDL hors transaction : CREATE DATABASE l'interdit).
+    # Les deux scripts suppriment puis recreent leurs tables : le chargement repart de zero
+    # (staging vide, IDENTITY reinitialisees) et dim_temps est remplie par le script DWH.
+    run_sql_script(cursor, DB_QUERIES_DIR / "schema_staging.sql")
     print("  [OK] STAGING_MJCC schema created/reset.")
-
-    schema_dwh_path = db_queries_dir / "schema_dwh_sqlserver.sql"
-    if schema_dwh_path.exists():
-        with open(schema_dwh_path, "r", encoding="utf-8") as f:
-            sql_dwh = f.read()
-
-        for batch in sql_dwh.split("GO"):
-            b = batch.strip()
-            if b:
-                try:
-                    cursor.execute(b)
-                except pyodbc.Error:
-                    pass
-
-    cursor.execute("""
-        USE DWH_MJCC;
-        IF OBJECT_ID('dbo.dim_temps', 'U') IS NOT NULL 
-        BEGIN
-            DELETE FROM dbo.dim_temps;
-            WITH Dates AS (
-                SELECT CAST('2018-01-01' AS DATE) AS d
-                UNION ALL
-                SELECT DATEADD(DAY, 1, d)
-                FROM Dates
-                WHERE d <= '2026-12-31'
-            )
-            INSERT INTO dbo.dim_temps (
-                temps_id, date_complete, jour, mois, annee, trimestre,
-                nom_jour, nom_mois, jour_semaine, semaine_annee, est_weekend
-            )
-            SELECT 
-                CONVERT(INT, FORMAT(d, 'yyyyMMdd')),
-                d,
-                DAY(d),
-                MONTH(d),
-                YEAR(d),
-                DATEPART(QUARTER, d),
-                CASE DATEPART(WEEKDAY, d)
-                    WHEN 1 THEN 'Dimanche' WHEN 2 THEN 'Lundi' WHEN 3 THEN 'Mardi'
-                    WHEN 4 THEN 'Mercredi' WHEN 5 THEN 'Jeudi' WHEN 6 THEN 'Vendredi'
-                    WHEN 7 THEN 'Samedi'
-                END,
-                CASE MONTH(d)
-                    WHEN 1  THEN 'Janvier'   WHEN 2  THEN 'Fevrier'  WHEN 3  THEN 'Mars'
-                    WHEN 4  THEN 'Avril'     WHEN 5  THEN 'Mai'      WHEN 6  THEN 'Juin'
-                    WHEN 7  THEN 'Juillet'   WHEN 8  THEN 'Aout'     WHEN 9  THEN 'Septembre'
-                    WHEN 10 THEN 'Octobre'   WHEN 11 THEN 'Novembre' WHEN 12 THEN 'Decembre'
-                END,
-                CASE WHEN DATEPART(WEEKDAY, d) = 1 THEN 7 ELSE DATEPART(WEEKDAY, d) - 1 END,
-                DATEPART(ISO_WEEK, d),
-                CASE WHEN DATEPART(WEEKDAY, d) IN (1, 7) THEN 1 ELSE 0 END
-            FROM Dates
-            OPTION (MAXRECURSION 4000);
-        END
-    """)
-
+    run_sql_script(cursor, DB_QUERIES_DIR / "schema_dwh_sqlserver.sql")
     print("  [OK] DWH_MJCC schema & dim_temps created/reset.")
 
-    # Step 2: Populate STAGING_MJCC from PassJeunesDB (T-SQL)
-    cursor.execute("USE STAGING_MJCC;")
-    cursor.execute("INSERT INTO dbo.stg_passjeunes_beneficiaire SELECT * FROM PassJeunesDB.dbo.Beneficiaire;")
-    cursor.execute("INSERT INTO dbo.stg_passjeunes_offre SELECT * FROM PassJeunesDB.dbo.Offre;")
-    cursor.execute("INSERT INTO dbo.stg_passjeunes_solde SELECT * FROM PassJeunesDB.dbo.Solde;")
-    cursor.execute("INSERT INTO dbo.stg_passjeunes_operation SELECT * FROM PassJeunesDB.dbo.Operation;")
-    cursor.execute("INSERT INTO dbo.stg_passjeunes_motatawi3 SELECT * FROM PassJeunesDB.dbo.Motatawi3;")
-    print("  [OK] STAGING_MJCC populated from PassJeunesDB.")
+    # Etapes 2 a 5 : une seule transaction.
+    conn.autocommit = False
+    try:
+        cursor.execute("USE STAGING_MJCC;")
+        for src_table, stg_table in PASSJEUNES_TABLES:
+            cursor.execute(f"TRUNCATE TABLE {stg_table};")
+            cursor.execute(f"INSERT INTO {stg_table} SELECT * FROM PassJeunesDB.dbo.{src_table};")
+            print(f"  [OK] {stg_table}: {cursor.rowcount} lignes (PassJeunesDB).")
 
-    # Step 3: Populate STAGING_MJCC from generated Jam3iya scripts
-    table_mapping = [
-        ("06_jam3iya_maison_jeunes.sql", "maison_jeunes", "dbo.stg_jam3iya_maison_jeunes"),
-        ("07_jam3iya_association.sql", "association", "dbo.stg_jam3iya_association"),
-        ("08_jam3iya_personne_association.sql", "personne_association", "dbo.stg_jam3iya_personne_association"),
-        ("09_jam3iya_colonie_vacances.sql", "colonie_vacances", "dbo.stg_jam3iya_colonie_vacances"),
-        ("10_jam3iya_activite.sql", "activite", "dbo.stg_jam3iya_activite"),
-        ("11_jam3iya_rapport_activite.sql", "rapport_activite", "dbo.stg_jam3iya_rapport_activite"),
-    ]
+        for fname, src_table, stg_table in JAM3IYA_TABLES:
+            cursor.execute(f"TRUNCATE TABLE {stg_table};")
+            n = load_jam3iya_script(cursor, SCRIPTS_DIR / fname, src_table, stg_table)
+            print(f"  [OK] {stg_table}: {n} lignes (Jam3iya).")
 
-    for fname, src_tbl, stg_table in table_mapping:
-        fpath = scripts_dir / fname
-        if fpath.exists():
-            with open(fpath, "r", encoding="utf-8") as f:
-                sql_text = f.read()
-            sql_text = re.sub(r"USE jam3iya_db;\s*", "", sql_text)
-            sql_text = re.sub(r"--[^\n]*\n", "", sql_text)
-            sql_text = re.sub(rf"INSERT INTO {src_tbl}", f"INSERT INTO {stg_table}", sql_text)
-            for stmt in sql_text.split(";"):
-                s = stmt.strip()
-                if "INSERT INTO" in s:
-                    try:
-                        cursor.execute(s)
-                    except pyodbc.Error as e:
-                        print(f"Error in {stg_table}:", e)
+        cursor.execute("USE DWH_MJCC;")
+        for table, sql in DWH_STEPS:
+            cursor.execute(sql)
+            print(f"  [OK] DWH: {table}: {cursor.rowcount} lignes.")
 
-    print("  [OK] STAGING_MJCC populated from Jam3iya source data.")
+        errors = []
+        for table, expected_sql in FACT_CHECKS:
+            expected = cursor.execute(expected_sql).fetchval()
+            loaded = cursor.execute(f"SELECT COUNT(*) FROM dbo.{table};").fetchval()
+            status = "OK" if expected == loaded else "ECART"
+            print(f"  [{status}] {table}: {loaded} lignes chargees / {expected} attendues.")
+            if expected != loaded:
+                errors.append(table)
+        if errors:
+            raise RuntimeError(f"Nombre de lignes incoherent dans : {', '.join(errors)}")
 
-    # Step 4: Populate DWH_MJCC Dimensions
-    cursor.execute("USE DWH_MJCC;")
-
-    # 4a. dim_region
-    sql_dim_region = """
-    INSERT INTO dbo.dim_region (ville, region, zone_geo)
-    SELECT DISTINCT 
-        ville, 
-        region,
-        CASE 
-            WHEN region IN (N'Tanger-Tetouan-Al Hoceima', N'Rabat-Sale-Kenitra', N'Fes-Meknes', N'Oriental') THEN N'Nord'
-            WHEN region IN (N'Casablanca-Settat', N'Marrakech-Safi', N'Beni Mellal-Khénifra', N'Draa-Tafilalet') THEN N'Centre'
-            WHEN region IN (N'Souss-Massa', N'Guelmim-Oued Noun') THEN N'Sud'
-            ELSE N'Sahara'
-        END AS zone_geo
-    FROM (
-        SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND region IS NOT NULL
-        UNION
-        SELECT ville, region FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND region IS NOT NULL
-        UNION
-        SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND region IS NOT NULL
-    ) AS v;
-    """
-    cursor.execute(sql_dim_region)
-    print("  [OK] DWH: dim_region populated.")
-
-    # 4b. dim_beneficiaire
-    sql_dim_benef = """
-    INSERT INTO dbo.dim_beneficiaire (
-        source_id, cin, nom, prenom, genre, date_naissance,
-        nationalite, type_statut, en_situation_handicap, statut_pass,
-        tranche_age, date_inscription
-    )
-    SELECT 
-        id AS source_id, cin, nom, prenom, genre, date_naissance,
-        nationalite, type_statut, en_situation_handicap, statut_pass,
-        CASE 
-            WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 16 AND 18 THEN N'16-18'
-            WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 19 AND 22 THEN N'19-22'
-            WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 23 AND 25 THEN N'23-25'
-            ELSE N'26-30'
-        END AS tranche_age,
-        date_inscription
-    FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire;
-    """
-    cursor.execute(sql_dim_benef)
-    print("  [OK] DWH: dim_beneficiaire populated.")
-
-    # 4c. dim_offre
-    sql_dim_offre = """
-    INSERT INTO dbo.dim_offre (
-        source_id, nom_partenaire, secteur, categorie, nom_offre,
-        description, conditions, type_avantage, valeur_avantage, unite_avantage,
-        tarif_pass_jeunes, tarif_public, montant_a_debiter, montant_a_payer,
-        solde_initial, solde_mensuel, ville_offre, region_offre, actif
-    )
-    SELECT 
-        id AS source_id,
-        ISNULL(nom_partenaire, N'Non precise') AS nom_partenaire,
-        categorie AS secteur,
-        categorie,
-        nom_offre,
-        description,
-        conditions,
-        type_avantage,
-        valeur_avantage,
-        unite_avantage,
-        tarif_pass_jeunes,
-        tarif_public,
-        montant_a_debiter,
-        montant_a_payer,
-        solde_initial,
-        solde_mensuel,
-        ville AS ville_offre,
-        region AS region_offre,
-        actif
-    FROM STAGING_MJCC.dbo.stg_passjeunes_offre;
-    """
-    cursor.execute(sql_dim_offre)
-    print("  [OK] DWH: dim_offre populated.")
-
-    # 4d. dim_association
-    sql_dim_assoc = """
-    INSERT INTO dbo.dim_association (
-        source_id, nom, type, domaine_activite, statut, nb_membres, date_creation
-    )
-    SELECT 
-        id AS source_id, nom, type, domaine_activite, statut, nb_membres, date_creation
-    FROM STAGING_MJCC.dbo.stg_jam3iya_association;
-    """
-    cursor.execute(sql_dim_assoc)
-    print("  [OK] DWH: dim_association populated.")
-
-    # 4e. dim_maison_jeunes
-    sql_dim_maison = """
-    INSERT INTO dbo.dim_maison_jeunes (
-        source_id, nom, capacite_accueil, statut, date_ouverture
-    )
-    SELECT 
-        id AS source_id, nom, capacite_accueil, statut, date_ouverture
-    FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes;
-    """
-    cursor.execute(sql_dim_maison)
-    print("  [OK] DWH: dim_maison_jeunes populated.")
-
-    # Step 5: Populate DWH_MJCC Fact Tables
-
-    # 5a. fait_operations
-    sql_fait_ops = """
-    INSERT INTO dbo.fait_operations (
-        source_id, temps_id, region_id, beneficiaire_id, offre_id, montant_reduction, nb_operations
-    )
-    SELECT 
-        o.id AS source_id,
-        ISNULL(t.temps_id, 20210101) AS temps_id,
-        ISNULL(r.region_id, (SELECT TOP 1 region_id FROM dbo.dim_region)) AS region_id,
-        b.beneficiaire_id,
-        f.offre_id,
-        o.montant_reduction,
-        1 AS nb_operations
-    FROM STAGING_MJCC.dbo.stg_passjeunes_operation o
-    JOIN dbo.dim_beneficiaire b ON b.source_id = o.beneficiaire_id
-    JOIN dbo.dim_offre f ON f.source_id = o.offre_id
-    LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(o.date_operation AS DATE)
-    LEFT JOIN dbo.dim_region r ON r.ville = o.ville;
-    """
-    cursor.execute(sql_fait_ops)
-    print("  [OK] DWH: fait_operations populated.")
-
-    # 5b. fait_solde
-    sql_fait_solde = """
-    INSERT INTO dbo.fait_solde (
-        source_id, temps_id, beneficiaire_id, offre_id, annee, credit_initial, credit_restant
-    )
-    SELECT 
-        s.id AS source_id,
-        ISNULL(t.temps_id, 20210101) AS temps_id,
-        b.beneficiaire_id,
-        f.offre_id,
-        s.annee,
-        s.credit_initial,
-        s.credit_restant
-    FROM STAGING_MJCC.dbo.stg_passjeunes_solde s
-    JOIN dbo.dim_beneficiaire b ON b.source_id = s.beneficiaire_id
-    JOIN dbo.dim_offre f ON f.source_id = s.offre_id
-    LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(s.date_renouvellement AS DATE);
-    """
-    cursor.execute(sql_fait_solde)
-    print("  [OK] DWH: fait_solde populated.")
-
-    # 5c. fait_activites
-    sql_fait_act = """
-    INSERT INTO dbo.fait_activites (
-        source_id, temps_id, region_id, association_id, maison_id,
-        type_activite, statut, budget, nb_participants, taux_satisfaction, budget_consomme, duree_jours
-    )
-    SELECT 
-        a.id AS source_id,
-        ISNULL(t.temps_id, 20210101) AS temps_id,
-        ISNULL(r.region_id, (SELECT TOP 1 region_id FROM dbo.dim_region)) AS region_id,
-        assoc.association_id,
-        m.maison_id,
-        a.type_activite,
-        a.statut,
-        a.budget,
-        ISNULL(rap.nb_participants, 0) AS nb_participants,
-        ISNULL(rap.taux_satisfaction, 0) AS taux_satisfaction,
-        ISNULL(rap.budget_consomme, 0) AS budget_consomme,
-        ISNULL(DATEDIFF(DAY, a.date_debut, a.date_fin), 1) AS duree_jours
-    FROM STAGING_MJCC.dbo.stg_jam3iya_activite a
-    JOIN dbo.dim_association assoc ON assoc.source_id = a.association_id
-    JOIN dbo.dim_maison_jeunes m ON m.source_id = a.maison_jeunes_id
-    LEFT JOIN STAGING_MJCC.dbo.stg_jam3iya_rapport_activite rap ON rap.activite_id = a.id
-    LEFT JOIN STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes stg_m ON stg_m.id = a.maison_jeunes_id
-    LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(a.date_debut AS DATE)
-    LEFT JOIN dbo.dim_region r ON r.ville = stg_m.ville AND r.region = stg_m.region;
-    """
-    cursor.execute(sql_fait_act)
-    print("  [OK] DWH: fait_activites populated.")
-
-    # 5d. fait_motatawi3
-    sql_fait_mot = """
-    INSERT INTO dbo.fait_motatawi3 (
-        source_id, temps_id, region_id, beneficiaire_id,
-        edition, domaine_volontariat, niveau_etudes, statut_dossier, statut
-    )
-    SELECT 
-        m.id AS source_id,
-        ISNULL(t.temps_id, 20210101) AS temps_id,
-        ISNULL(r.region_id, (SELECT TOP 1 region_id FROM dbo.dim_region)) AS region_id,
-        b.beneficiaire_id,
-        m.edition,
-        m.domaine_volontariat,
-        m.niveau_etudes,
-        m.statut_dossier,
-        m.statut
-    FROM STAGING_MJCC.dbo.stg_passjeunes_motatawi3 m
-    JOIN dbo.dim_beneficiaire b ON b.source_id = m.beneficiaire_id
-    LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(m.date_inscription AS DATE)
-    LEFT JOIN dbo.dim_region r ON r.region = m.region;
-    """
-    cursor.execute(sql_fait_mot)
-    print("  [OK] DWH: fait_motatawi3 populated.")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        print("\n  [ECHEC] Transaction annulee : aucune donnee staging/DWH n'a ete validee.")
+        raise
+    finally:
+        conn.close()
 
     print("\n" + "=" * 60)
     print("  PIPELINE ETL TERMINE AVEC SUCCES !")
     print("  Toutes les tables de STAGING_MJCC et DWH_MJCC sont chargees.")
     print("=" * 60)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
