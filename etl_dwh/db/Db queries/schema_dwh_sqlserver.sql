@@ -47,7 +47,7 @@ GO
 -- ============================================================
 --  dim_temps — Dimension temporelle
 --  Hierarchie : Annee > Trimestre > Mois > Jour
---  Periode couverte : 2018-01-01 a 2026-12-31
+--  Periode couverte : 2018-01-01 a 2030-12-31
 -- ============================================================
 CREATE TABLE dbo.dim_temps (
     temps_id        INT           PRIMARY KEY,   -- format YYYYMMDD
@@ -64,13 +64,15 @@ CREATE TABLE dbo.dim_temps (
 );
 GO
 
--- Remplissage automatique de dim_temps (2018-2026)
+-- Remplissage automatique de dim_temps (2018-2030)
+-- SET DATEFIRST 7 : les noms de jours ne dependent pas de la langue de la session.
+SET DATEFIRST 7;
 WITH Dates AS (
     SELECT CAST('2018-01-01' AS DATE) AS d
     UNION ALL
     SELECT DATEADD(DAY, 1, d)
     FROM Dates
-    WHERE d <= '2026-12-31'
+    WHERE d < '2030-12-31'
 )
 INSERT INTO dbo.dim_temps (
     temps_id, date_complete, jour, mois, annee, trimestre,
@@ -98,7 +100,7 @@ SELECT
     DATEPART(ISO_WEEK, d),
     CASE WHEN DATEPART(WEEKDAY, d) IN (1, 7) THEN 1 ELSE 0 END
 FROM Dates
-OPTION (MAXRECURSION 4000);
+OPTION (MAXRECURSION 5000);
 GO
 
 -- ============================================================
@@ -322,12 +324,45 @@ CREATE INDEX idx_fait_mot_benef ON dbo.fait_motatawi3(beneficiaire_id);
 GO
 
 -- ============================================================
+--  ml_score_beneficiaire — Resultats des modeles ML
+--  Ecrite par ml_models/ (churn, segmentation, recommandation).
+--  Cle = identifiant SOURCE du beneficiaire (PassJeunesDB.Beneficiaire.id),
+--  stable d'un chargement a l'autre, contrairement a beneficiaire_id.
+--  Table creee seulement si absente et jamais videe par l'ETL :
+--  les scores survivent aux rechargements du DWH. Le cube SSAS
+--  la joint a dim_beneficiaire (partition de dim_beneficiaire).
+-- ============================================================
+IF OBJECT_ID('dbo.ml_score_beneficiaire', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.ml_score_beneficiaire (
+        beneficiaire_source_id  INT           NOT NULL PRIMARY KEY,
+        -- Churn (ML_Churn/integrate_churn_powerbi.py)
+        churn_probability       DECIMAL(6,4)  NULL,
+        churn_predicted         BIT           NULL,
+        churn_risk_segment      NVARCHAR(20)  NULL,
+        churn_date_score        DATE          NULL,
+        churn_modele            NVARCHAR(100) NULL,
+        -- Segmentation (ML_Segmentation/segmentation_beneficiaires.py)
+        segment_beneficiaire    NVARCHAR(30)  NULL,
+        segment_date_calcul     DATE          NULL,
+        -- Recommandation (ML_Recommandation/recommandation_offres.py)
+        recommandation_offre_1  NVARCHAR(400) NULL,
+        recommandation_offre_2  NVARCHAR(400) NULL,
+        recommandation_offre_3  NVARCHAR(400) NULL,
+        secteur_recommande      NVARCHAR(100) NULL,
+        recommandation_date     DATE          NULL
+    );
+END
+GO
+
+-- ============================================================
 --  MESSAGE DE CONFIRMATION
 -- ============================================================
 PRINT '========================================================';
 PRINT '  DWH_MJCC cree avec succes !';
+PRINT '  ML : ml_score_beneficiaire (conservee entre deux chargements)';
 PRINT '  DIMENSIONS :';
-PRINT '    - dim_temps          (remplie : 2018-2026)';
+PRINT '    - dim_temps          (remplie : 2018-2030)';
 PRINT '    - dim_region         (a peupler via ETL)';
 PRINT '    - dim_beneficiaire   (a peupler via ETL)';
 PRINT '    - dim_offre          (a peupler via ETL)';
