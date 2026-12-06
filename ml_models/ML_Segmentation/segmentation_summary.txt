@@ -1,11 +1,13 @@
 SEGMENTATION DES BENEFICIAIRES - RESUME
 ==================================================
 
-Algorithme : K-Means (K=3)
+Algorithme : K-Means (K=2, choisi par le score de silhouette)
 Features   : 16
-Silhouette : 0.2960
+Silhouette : 0.3195
+Population : beneficiaires ayant au moins une operation ; les autres
+             forment le segment de regle 'Inactif' (hors K-Means).
 
 Segments :
-  Super-Actif          : 3,779 (37.8%)
-  Regulier             : 4,615 (46.2%)
-  Occasionnel          : 1,606 (16.1%)
+  Régulier             : 5,658 (56.6%)
+  Inactif              : 2,261 (22.6%)
+  Super-Actif          : 2,081 (20.8%)

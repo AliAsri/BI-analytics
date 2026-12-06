@@ -40,7 +40,7 @@ Le projet couvre l'intégralité du cycle de vie de la donnée (Data Engineering
 2. **Stockage Centralisé (DWH)** : SQL Server (Modélisation en Étoile).
 3. **Couche Sémantique (OLAP)** : SQL Server Analysis Services (SSAS) Tabular.
 4. **Data Visualisation (BI)** : Power BI.
-5. **Intelligence Artificielle (ML)** : Python (Scikit-Learn, XGBoost, Pandas). Les résultats des prédictions sont réinjectés dans le DWH via un pipeline automatisé (PowerShell + AMO/TOM) pour être visualisés sans rupture de cohérence.
+5. **Intelligence Artificielle (ML)** : Python (Scikit-Learn, XGBoost, Pandas). Les résultats sont écrits dans la table `dbo.ml_score_beneficiaire` du DWH, jointe à `dim_beneficiaire` par le cube SSAS ; un Process Full (TOM) rafraîchit ensuite le cube.
 
 ---
 
@@ -79,26 +79,27 @@ Le tableau de bord décisionnel est composé de 6 pages interactives :
 
 ## 🧠 Modèles de Machine Learning
 
-Les algorithmes Python interagissent directement avec SQL Server via `pyodbc` pour extraire les données, les entraîner, et écrire les prédictions finales dans les tables de dimensions.
+Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_common.py`) et écrivent leurs résultats dans `dbo.ml_score_beneficiaire`, par un MERGE transactionnel. Cette table, indexée par l'identifiant source du bénéficiaire, n'est pas vidée par l'ETL : les scores survivent aux rechargements du DWH. Les colonnes et mesures ML sont définies dans `Model.bim` (plus aucune modification du modèle par script).
+
+> Les métriques ci-dessous sont obtenues sur les données **synthétiques** du dépôt (10 000 bénéficiaires, 48 348 opérations, 2021-2024). Le comportement d'abandon y est simulé : elles valident la méthode, pas une performance sur données réelles.
 
 ### 1. Prédiction de l'Attrition (Churn)
-- **Objectif** : Identifier les jeunes qui risquent d'abandonner le Pass Jeunes.
-- **Algorithme** : Stacking Classifier (combinaison de Random Forest, XGBoost, et Logistic Regression).
-- **Features** : RFM (Récence, Fréquence, Montant), âge, historique transactionnel (38 variables).
-- **Performance** : F1-score 0,62 et AUC-ROC 0,77 (Stacking) sur un jeu de 2 000 profils synthétiques ; F1 en validation croisée 5 plis : 0,55 ± 0,02.
-- **Intégration** : scores de risque réintégrés dans le DWH puis le cube SSAS.
+- **Objectif** : Identifier les jeunes qui risquent de ne plus utiliser le Pass Jeunes.
+- **Définition** : churn = aucune opération dans les 6 mois qui suivent la date de coupure, parmi les jeunes inscrits dont le pass reste valide pendant ces 6 mois (l'expiration à 30 ans n'est pas un abandon).
+- **Protocole** : validation temporelle. Variables calculées au 2023-12-31 pour l'apprentissage ; sélection du modèle (Logistic Regression, Random Forest, Gradient Boosting, XGBoost, Stacking) et du seuil par validation croisée 5 plis, SMOTE refait dans chaque pli ; test unique sur la coupure 2024-06-30, jamais vue à l'entraînement.
+- **Features** : 32 variables (récence, fréquence, montants, fenêtres 30/90/180/365 jours, tendance, parts par catégorie, ancienneté, âge, jours avant expiration du pass).
+- **Performance (test hors période)** : modèle retenu Logistic Regression, AUC-ROC 0,81, F1 0,74 (précision 0,65, rappel 0,88) ; référence naïve fondée sur la seule récence : AUC 0,78. Validation croisée : AUC 0,75 à 0,77 selon le modèle.
+- **Intégration** : `integrate_churn_powerbi.py` recharge le modèle sauvegardé (`churn_model.joblib`), score les jeunes à la dernière date disponible (risque sur les 6 mois suivants) et publie probabilité, prédiction et segment de risque.
 
 ### 2. Segmentation Comportementale (Clustering)
 - **Objectif** : Créer des profils types d'utilisateurs.
-- **Algorithme** : K-Means (Optimisé via la méthode du Coude et le score de Silhouette, K=3).
-- **Segments Identifiés** : *Super-Actifs*, *Réguliers*, *Occasionnels*.
+- **Algorithme** : K-Means sur 16 variables RFM et comportementales ; K choisi par le score de silhouette (K=2, silhouette 0,32).
+- **Segments** : *Super-Actif* (20,8 %), *Régulier* (56,6 %), et *Inactif* (22,6 %), segment de règle pour les jeunes sans aucune opération, exclus du K-Means.
 
 ### 3. Moteur de Recommandation Personnalisée
 - **Objectif** : Suggérer à chaque jeune les offres les plus pertinentes.
-- **Algorithme** : Filtrage Collaboratif (User-Based, Similarité Cosinus) + repli Content-Based.
-- **Intégration** : Top offres et catégorie recommandée ajoutés pour chaque utilisateur.
-
-
+- **Algorithme** : Filtrage Collaboratif item-item (Similarité Cosinus) + repli sur les offres les plus populaires.
+- **Règles** : 3 offres actives réelles et distinctes par jeune, hors offres déjà utilisées, plus un secteur recommandé.
 
 ---
 
@@ -131,13 +132,15 @@ Les algorithmes Python interagissent directement avec SQL Server via `pyodbc` po
 - Power BI Desktop
 
 ### Étapes de lancement
-1. **Base de données** : exécutez les scripts SQL dans `etl_dwh/db/` pour créer les bases sources, `STAGING_MJCC` et `DWH_MJCC`.
+1. **Base de données** : exécutez les scripts SQL dans `etl_dwh/db/` pour créer les bases sources, `STAGING_MJCC` et `DWH_MJCC`. Pour jam3iya_db, après `fk_validation_cin_trigger.sql`, chargez `source_data_sql/scripts_sql/00_jam3iya_cin_beneficiaires_valides.sql` avant `08_jam3iya_personne_association.sql` (sinon le trigger rejette les personnes liées par CIN). Les données de démonstration se régénèrent avec `python etl_dwh/db/source_data_sql/generate_source_data.py`.
 2. **ETL** : lancez le script d'orchestration `python etl_dwh/execute_full_dwh_etl.py` (ou déployez le projet SSIS `etl_dwh/SSIS/ETL_MJCC`) pour charger les données.
 3. **Modèle sémantique** : déployez le projet SSAS `etl_dwh/SSIS/SSAS_MJCC` (`Model.bim`) sur votre instance SSAS Tabular.
 4. **Machine Learning** :
    - `pip install -r requirements.txt`
-   - Naviguez vers `ml_models/` et exécutez séquentiellement les modèles (ex : `python ML_Churn/churn_prediction_v2.py`) pour générer les prédictions en base et réintégrer les scores au cube.
-5. **Power BI** : ouvrez `bi_dashboard/MJCC_Dashboard.pbix` et actualisez les données pour visualiser les analyses et les KPIs ML.
+   - Instance par défaut : `localhost`, base `DWH_MJCC`, cube `localhost\SSASTAB` / `SSAS_MJCC_PROD`. Variables d'environnement facultatives : `MJCC_SQL_SERVER`, `MJCC_DWH_DATABASE`, `MJCC_ODBC_DRIVER`, `MJCC_SSAS_SERVER`, `MJCC_SSAS_DATABASE`, `MJCC_TOM_DLL`.
+   - `python ml_models/ML_Churn/churn_prediction_v2.py` (entraîne, évalue, sauvegarde le modèle), puis `python ml_models/ML_Churn/integrate_churn_powerbi.py` (score et publie).
+   - `python ml_models/ML_Segmentation/segmentation_beneficiaires.py` et `python ml_models/ML_Recommandation/recommandation_offres.py`.
+5. **Power BI** : ouvrez `bi_dashboard/MJCC_Dashboard.pbix` et actualisez les données pour visualiser les analyses et les KPIs ML. Le rapport embarque sa propre copie du modèle : après une évolution de `Model.bim` (colonnes ML, types de date), actualisez-le ou reconnectez-le au cube.
 
 ---
 

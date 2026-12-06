@@ -3,11 +3,12 @@ MOTEUR DE RECOMMANDATION D'OFFRES PERSONNALISEES
 
 Beneficiaires Scores : 10,000
 Offres Actives       : 114
-Algorithme          : Collaborative Filtering (Cosine Similarity) + Content-Based Fallback
+Algorithme          : Collaborative Filtering item-item (Cosine Similarity) + repli popularite
+Regles              : offres actives uniquement, 3 libelles distincts, offres deja utilisees exclues
 
 Top 5 Secteurs Recommandes :
-  Culture              : 6,445 (64.5%)
-  Santé                : 1,826 (18.3%)
-  Academy              : 524 (5.2%)
-  Banking              : 342 (3.4%)
-  Loisir               : 306 (3.1%)
+  Culture              : 6,261 (62.6%)
+  Santé                : 2,486 (24.9%)
+  Loisir               : 390 (3.9%)
+  Transport            : 287 (2.9%)
+  Academy              : 282 (2.8%)
