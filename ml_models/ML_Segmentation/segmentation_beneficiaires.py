@@ -8,41 +8,48 @@ Pipeline complet :
     - Feature Engineering RFM + Comportemental
     - Clustering K-Means (optimisation via Elbow + Silhouette)
     - Analyse et nommage dynamique des segments
-    - Intégration vers SQL Server, SSAS et Power BI
+    - Intégration vers SQL Server (dbo.ml_score_beneficiaire), SSAS et Power BI
+
+Les bénéficiaires sans aucune opération forment un segment de règle « Inactif » :
+ils ne sont pas passés au K-Means (ils formaient sinon un cluster artificiel,
+isolé par une valeur de récence sentinelle).
 """
 
-import subprocess
+import os
+import sys
 import warnings
+from datetime import date
 from pathlib import Path
 
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pyodbc
 from matplotlib.gridspec import GridSpec
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import StandardScaler
 
-warnings.filterwarnings('ignore')
+warnings.filterwarnings('ignore', category=FutureWarning)
 matplotlib.use('Agg')
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ml_common import read_sql, refresh_ssas, upsert_ml_scores  # noqa: E402
 
-def extract_data(conn_str: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
+
+def extract_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
     """Extrait les données bénéficiaires et opérations pour la segmentation."""
     print("=" * 70)
     print("ETAPE 1 : Extraction des données")
     print("=" * 70)
 
-    conn = pyodbc.connect(conn_str)
-    df_benef = pd.read_sql("""
-        SELECT beneficiaire_id, genre, tranche_age, statut_pass,
+    df_benef = read_sql("""
+        SELECT beneficiaire_id, source_id, genre, statut_pass,
                en_situation_handicap, est_membre_association, date_inscription
         FROM dbo.dim_beneficiaire
-    """, conn)
+    """)
 
-    df_ops = pd.read_sql("""
+    df_ops = read_sql("""
         SELECT f.beneficiaire_id, f.montant_reduction, f.nb_operations,
                f.offre_id, t.date_complete, t.est_weekend,
                r.region, o.secteur
@@ -50,8 +57,9 @@ def extract_data(conn_str: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestam
         INNER JOIN dbo.dim_temps t ON f.temps_id = t.temps_id
         INNER JOIN dbo.dim_region r ON f.region_id = r.region_id
         INNER JOIN dbo.dim_offre o ON f.offre_id = o.offre_id
-    """, conn)
-    conn.close()
+    """)
+    df_ops['montant_reduction'] = df_ops['montant_reduction'].astype(float)
+    df_ops['est_weekend'] = df_ops['est_weekend'].astype(int)
 
     df_ops['date_complete'] = pd.to_datetime(df_ops['date_complete'])
     df_benef['date_inscription'] = pd.to_datetime(df_benef['date_inscription'])
@@ -92,19 +100,6 @@ def feature_engineering(df_benef: pd.DataFrame, df_ops: pd.DataFrame, ref_date: 
     df['est_membre_association'] = df['est_membre_association'].fillna(0).astype(int)
     df.drop(columns=['date_inscription'], inplace=True)
 
-    benef_no_ops = df_benef[~df_benef['beneficiaire_id'].isin(rfm['beneficiaire_id'])].copy()
-    if len(benef_no_ops) > 0:
-        no_ops_data = pd.DataFrame({
-            'beneficiaire_id': benef_no_ops['beneficiaire_id'],
-            'recency': 999, 'frequency': 0, 'monetary': 0, 'montant_moyen': 0,
-            'nb_offres': 0, 'nb_secteurs': 0, 'nb_regions': 0, 'nb_jours_actifs': 0,
-            'nb_weekends': 0, 'duree_activite': 0, 'frequence_mensuelle': 0,
-            'ratio_weekend': 0, 'diversite_offres': 0, 'intensite': 0,
-            'anciennete': (ref_date - benef_no_ops['date_inscription']).dt.days.values,
-            'est_membre_association': benef_no_ops['est_membre_association'].fillna(0).astype(int).values,
-        })
-        df = pd.concat([df, no_ops_data], ignore_index=True)
-
     feature_cols = [c for c in df.columns if c != 'beneficiaire_id']
     return df, feature_cols
 
@@ -128,9 +123,9 @@ def perform_clustering(df: pd.DataFrame, feature_cols: list) -> tuple:
         inertias.append(km.inertia_)
         silhouettes.append(silhouette_score(X_scaled, labels, sample_size=5000, random_state=42))
 
-    best_k = list(K_range)[np.argmax(silhouettes)]
-    if 4 in K_range and silhouettes[list(K_range).index(4)] > max(silhouettes) * 0.9:
-        best_k = 4  # Privilégier 4 segments pour l'interprétabilité
+    best_k = list(K_range)[np.argmax(silhouettes)]   # K choisi par le score de silhouette
+    print("  Silhouette par K : " + ", ".join(f"K={k}: {v:.3f}" for k, v in zip(K_range, silhouettes)))
+    print(f"  K retenu : {best_k}")
 
     km_final = KMeans(n_clusters=best_k, random_state=42, n_init=20, max_iter=500)
     cluster_labels = km_final.fit_predict(X_scaled)
@@ -226,67 +221,37 @@ def visualize_clusters(df: pd.DataFrame, segment_map: dict, K_range, inertias, s
     plt.close()
 
 
-def update_sql_and_ssas(df: pd.DataFrame, conn_str: str):
-    """Insère les segments dans SQL Server et déploie le cube SSAS."""
+def update_sql_and_ssas(df: pd.DataFrame, df_benef: pd.DataFrame):
+    """Écrit les segments dans dbo.ml_score_beneficiaire puis rafraîchit le cube SSAS."""
     print("\n" + "=" * 70)
     print("ETAPE 6 & 7 : Ecriture dans SQL Server et SSAS")
     print("=" * 70)
 
-    conn = pyodbc.connect(conn_str, autocommit=True)
-    cursor = conn.cursor()
-
-    cursor.execute("""
-    IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dim_beneficiaire' AND COLUMN_NAME='segment_beneficiaire')
-    BEGIN
-        ALTER TABLE dbo.dim_beneficiaire ADD segment_beneficiaire NVARCHAR(30) DEFAULT 'Non classe';
-    END
-    """)
-
-    for _, row in df.iterrows():
-        cursor.execute("UPDATE dbo.dim_beneficiaire SET segment_beneficiaire = ? WHERE beneficiaire_id = ?", (row['segment'], int(row['beneficiaire_id'])))
-    conn.close()
-
-    ps_script = f"""
-    Add-Type -Path "C:\\Program Files\\Microsoft SQL Server Management Studio 22\\Release\\Common7\\IDE\\Microsoft.AnalysisServices.Tabular.dll"
-    $server = New-Object Microsoft.AnalysisServices.Tabular.Server
-    $server.Connect("localhost\\SSASTAB")
-    $db = $server.Databases["SSAS_MJCC_PROD"]
-    $tbl = $db.Model.Tables["dim_beneficiaire"]
-
-    if (-not $tbl.Columns.Contains("segment_beneficiaire")) {{
-        $col = New-Object Microsoft.AnalysisServices.Tabular.DataColumn
-        $col.Name = "segment_beneficiaire"
-        $col.DataType = [Microsoft.AnalysisServices.Tabular.DataType]::String
-        $col.SourceColumn = "segment_beneficiaire"
-        $tbl.Columns.Add($col)
-    }}
-
-    $db.Model.SaveChanges()
-    $db.Model.RequestRefresh([Microsoft.AnalysisServices.Tabular.RefreshType]::Full)
-    $db.Model.SaveChanges()
-    $server.Disconnect()
-    """
-
-    ps_path = str(Path(__file__).parent / "update_ssas_seg.ps1")
-    with open(ps_path, "w", encoding="utf-8") as f:
-        f.write(ps_script)
-
-    subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", ps_path], capture_output=True, text=True)
-    # os.remove(ps_path)  # Commenté pour conserver le script et pouvoir le relancer manuellement
+    segments = df_benef[['beneficiaire_id', 'source_id']].merge(
+        df[['beneficiaire_id', 'segment']], on='beneficiaire_id', how='left')
+    segments['segment'] = segments['segment'].fillna('Inactif')   # aucune opération
+    out = pd.DataFrame({
+        'beneficiaire_source_id': segments['source_id'].astype(int),
+        'segment_beneficiaire': segments['segment'],
+        'segment_date_calcul': date.today(),
+    })
+    n = upsert_ml_scores(out, ['segment_beneficiaire', 'segment_date_calcul'])
+    print(f"  {n:,} segments écrits dans dbo.ml_score_beneficiaire")
+    print(out['segment_beneficiaire'].value_counts().to_string())
+    refresh_ssas()
 
 
 def main():
     """Point d'entrée principal de la segmentation."""
-    CONN_STR = 'Driver={ODBC Driver 17 for SQL Server};Server=localhost;Database=DWH_MJCC;Trusted_Connection=yes;'
     OUTPUT_DIR = str(Path(__file__).parent)
 
-    df_benef, df_ops, ref_date = extract_data(CONN_STR)
+    df_benef, df_ops, ref_date = extract_data()
     df, feature_cols = feature_engineering(df_benef, df_ops, ref_date)
     cluster_labels, best_k, inertias, silhouettes, k_range = perform_clustering(df, feature_cols)
     segment_map = name_segments(df, cluster_labels)
     
     visualize_clusters(df, segment_map, k_range, inertias, silhouettes, best_k, OUTPUT_DIR)
-    update_sql_and_ssas(df, CONN_STR)
+    update_sql_and_ssas(df, df_benef)
 
 
 if __name__ == "__main__":

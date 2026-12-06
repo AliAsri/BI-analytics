@@ -8,7 +8,7 @@ Ce module implémente un moteur de recommandation hybride :
     1. Collaborative Filtering (Similarité Cosinus sur matrice bénéficiaire x offre).
     2. Content-Based Filtering (Affinité par secteur en fallback).
     3. Recommandation des 3 meilleures offres par jeune.
-    4. Intégration dans SQL Server puis dans SSAS (via TOM) pour Power BI.
+    4. Intégration dans SQL Server (dbo.ml_score_beneficiaire) puis rafraîchissement SSAS.
 
 Fonctions principales :
     - extract_data : Importation des données du Data Warehouse.
@@ -19,50 +19,49 @@ Fonctions principales :
 """
 
 import os
-import subprocess
+import sys
 import warnings
+from datetime import date
 from pathlib import Path
 
 import matplotlib
 import matplotlib.pyplot as plt
 import pandas as pd
-import pyodbc
 from matplotlib.gridspec import GridSpec
 from sklearn.metrics.pairwise import cosine_similarity
 
-warnings.filterwarnings('ignore')
+warnings.filterwarnings('ignore', category=FutureWarning)
 matplotlib.use('Agg')
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ml_common import read_sql, refresh_ssas, upsert_ml_scores  # noqa: E402
 
-def extract_data(conn_str: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+
+def extract_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Extrait les données nécessaires depuis DWH_MJCC."""
     print("=" * 70)
     print("ETAPE 1 : Extraction des données")
     print("=" * 70)
 
-    conn = pyodbc.connect(conn_str)
-
-    df_benef = pd.read_sql("""
-        SELECT beneficiaire_id, genre, tranche_age, statut_pass,
+    df_benef = read_sql("""
+        SELECT beneficiaire_id, source_id, genre, tranche_age, statut_pass,
                en_situation_handicap, est_membre_association
         FROM dbo.dim_beneficiaire
-    """, conn)
+    """)
 
-    df_ops = pd.read_sql("""
+    df_ops = read_sql("""
         SELECT f.beneficiaire_id, f.offre_id, f.nb_operations, f.montant_reduction,
                r.region, o.nom_offre, o.nom_partenaire, o.secteur, o.categorie
         FROM dbo.fait_operations f
         INNER JOIN dbo.dim_region r ON f.region_id = r.region_id
         INNER JOIN dbo.dim_offre o ON f.offre_id = o.offre_id
-    """, conn)
+    """)
 
-    df_offres = pd.read_sql("""
+    df_offres = read_sql("""
         SELECT offre_id, nom_offre, nom_partenaire, secteur, categorie, region_offre, actif
         FROM dbo.dim_offre
         WHERE actif = 1
-    """, conn)
-
-    conn.close()
+    """)
     
     print(f"  Bénéficiaires : {len(df_benef):,}")
     print(f"  Opérations    : {len(df_ops):,}")
@@ -117,6 +116,8 @@ def generate_recommendations(df_benef: pd.DataFrame, df_ops: pd.DataFrame, df_of
     user_top_secteur = user_fav_secteur.groupby('beneficiaire_id').first()['secteur'].to_dict()
 
     global_top_secteurs = df_ops['secteur'].value_counts().index.tolist()
+    offres_actives = set(df_offres['offre_id'])
+    top_global_actives = [oid for oid in top_global_offres.index if oid in offres_actives]
     recommandations = []
 
     for bid in df_benef['beneficiaire_id']:
@@ -132,18 +133,28 @@ def generate_recommendations(df_benef: pd.DataFrame, df_ops: pd.DataFrame, df_of
                     scores += item_similarity_df[used_id] * weight
             
             scores = scores.drop(labels=list(used_offres), errors='ignore')
-            top_ids = scores.sort_values(ascending=False).head(3).index.tolist()
-            
-            if len(top_ids) < 3:
-                fallback_ids = [oid for oid in top_global_offres.index if oid not in used_offres and oid not in top_ids]
-                top_ids.extend(fallback_ids[:3 - len(top_ids)])
+            scores = scores[scores.index.isin(offres_actives)]   # jamais d'offre inactive
+            candidats = scores[scores > 0].sort_values(ascending=False).index.tolist()
+            candidats += [oid for oid in top_global_actives if oid not in used_offres]
         else:
-            top_ids = top_global_offres.index[:3].tolist()
-        
-        rec_1 = offre_name_map.get(top_ids[0], 'Offre Culturelle Pass') if len(top_ids) > 0 else 'Offre Culture'
-        rec_2 = offre_name_map.get(top_ids[1], 'Offre Transport Pass') if len(top_ids) > 1 else 'Offre Transport'
-        rec_3 = offre_name_map.get(top_ids[2], 'Offre Sport Pass') if len(top_ids) > 2 else 'Offre Sport'
-        
+            used_offres = set()
+            candidats = list(top_global_actives)
+
+        # Top 3 de vraies offres actives, sans doublon de libelle : une meme offre existe
+        # parfois en plusieurs exemplaires (une par ville) sous le meme nom et partenaire.
+        deja_vus = {offre_name_map.get(oid) for oid in used_offres}
+        recs = []
+        for oid in candidats:
+            nom = offre_name_map.get(oid)
+            if nom is None or nom in deja_vus:
+                continue
+            deja_vus.add(nom)
+            recs.append(nom)
+            if len(recs) == 3:
+                break
+        recs += [None] * (3 - len(recs))
+        rec_1, rec_2, rec_3 = recs
+
         recommandations.append({
             'beneficiaire_id': bid,
             'recommandation_offre_1': rec_1,
@@ -206,77 +217,33 @@ def visualize_recommendations(df_recs: pd.DataFrame, df_offres: pd.DataFrame, us
     plt.close()
 
 
-def update_sql_and_ssas(df_recs: pd.DataFrame, conn_str: str):
-    """Enregistre les recommandations dans SQL Server et déploie sur SSAS."""
+def update_sql_and_ssas(df_recs: pd.DataFrame, df_benef: pd.DataFrame):
+    """Écrit les recommandations dans dbo.ml_score_beneficiaire puis rafraîchit le cube SSAS."""
     print("\n" + "=" * 70)
-    print("ETAPE 5 : Intégration SQL Server (DWH_MJCC) + SSAS (TOM)")
+    print("ETAPE 5 : Intégration SQL Server (DWH_MJCC) + SSAS")
     print("=" * 70)
 
-    conn = pyodbc.connect(conn_str, autocommit=True)
-    cursor = conn.cursor()
-
-    cursor.execute("""
-    IF NOT EXISTS (SELECT * FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dim_beneficiaire' AND COLUMN_NAME='recommandation_offre_1')
-    BEGIN
-        ALTER TABLE dbo.dim_beneficiaire ADD recommandation_offre_1 NVARCHAR(255) DEFAULT 'Non definie';
-        ALTER TABLE dbo.dim_beneficiaire ADD recommandation_offre_2 NVARCHAR(255) DEFAULT 'Non definie';
-        ALTER TABLE dbo.dim_beneficiaire ADD recommandation_offre_3 NVARCHAR(255) DEFAULT 'Non definie';
-        ALTER TABLE dbo.dim_beneficiaire ADD secteur_recommande NVARCHAR(100) DEFAULT 'Culture';
-    END
-    """)
-
-    for _, row in df_recs.iterrows():
-        cursor.execute("""
-            UPDATE dbo.dim_beneficiaire 
-            SET recommandation_offre_1 = ?, recommandation_offre_2 = ?, recommandation_offre_3 = ?, secteur_recommande = ?
-            WHERE beneficiaire_id = ?
-        """, (row['recommandation_offre_1'], row['recommandation_offre_2'], row['recommandation_offre_3'], row['secteur_recommande'], int(row['beneficiaire_id'])))
-
-    conn.close()
-
-    ps_script = f"""
-    Add-Type -Path "C:\\Program Files\\Microsoft SQL Server Management Studio 22\\Release\\Common7\\IDE\\Microsoft.AnalysisServices.Tabular.dll"
-    $server = New-Object Microsoft.AnalysisServices.Tabular.Server
-    $server.Connect("localhost\\SSASTAB")
-    $db = $server.Databases["SSAS_MJCC_PROD"]
-    $tbl = $db.Model.Tables["dim_beneficiaire"]
-
-    $cols = @("recommandation_offre_1", "recommandation_offre_2", "recommandation_offre_3", "secteur_recommande")
-    foreach ($colName in $cols) {{
-        if (-not $tbl.Columns.Contains($colName)) {{
-            $col = New-Object Microsoft.AnalysisServices.Tabular.DataColumn
-            $col.Name = $colName
-            $col.DataType = [Microsoft.AnalysisServices.Tabular.DataType]::String
-            $col.SourceColumn = $colName
-            $tbl.Columns.Add($col)
-        }}
-    }}
-
-    $db.Model.SaveChanges()
-    $db.Model.RequestRefresh([Microsoft.AnalysisServices.Tabular.RefreshType]::Full)
-    $db.Model.SaveChanges()
-    $server.Disconnect()
-    """
-
-    ps_path = str(Path(__file__).parent / "update_ssas_rec.ps1")
-    with open(ps_path, "w", encoding="utf-8") as f:
-        f.write(ps_script)
-
-    subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", ps_path], capture_output=True, text=True)
-    # os.remove(ps_path)  # Commenté pour conserver le script et pouvoir le relancer manuellement
+    out = df_recs.merge(df_benef[['beneficiaire_id', 'source_id']], on='beneficiaire_id', how='inner')
+    out = out.rename(columns={'source_id': 'beneficiaire_source_id'})
+    out['beneficiaire_source_id'] = out['beneficiaire_source_id'].astype(int)
+    out['recommandation_date'] = date.today()
+    cols = ['recommandation_offre_1', 'recommandation_offre_2', 'recommandation_offre_3',
+            'secteur_recommande', 'recommandation_date']
+    n = upsert_ml_scores(out, cols)
+    print(f"  {n:,} recommandations écrites dans dbo.ml_score_beneficiaire")
+    refresh_ssas()
 
 
 def main():
     """Point d'entrée du moteur de recommandation."""
-    CONN_STR = 'Driver={ODBC Driver 17 for SQL Server};Server=localhost;Database=DWH_MJCC;Trusted_Connection=yes;'
     OUTPUT_DIR = str(Path(__file__).parent)
 
-    df_benef, df_ops, df_offres = extract_data(CONN_STR)
+    df_benef, df_ops, df_offres = extract_data()
     user_item_matrix, item_similarity_df, top_global_offres = build_interaction_matrix(df_ops)
     df_recs, offre_name_map = generate_recommendations(df_benef, df_ops, df_offres, user_item_matrix, item_similarity_df, top_global_offres)
     
     visualize_recommendations(df_recs, df_offres, user_item_matrix, item_similarity_df, offre_name_map, OUTPUT_DIR)
-    update_sql_and_ssas(df_recs, CONN_STR)
+    update_sql_and_ssas(df_recs, df_benef)
 
 
 if __name__ == "__main__":

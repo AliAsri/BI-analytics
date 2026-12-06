@@ -42,3 +42,6 @@ obj/
 # VS user files
 *.dtproj.user
 *.bim_*.settings
+
+# Modeles ML entraines (regeneres par churn_prediction_v2.py)
+*.joblib
