@@ -87,14 +87,14 @@ Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_c
 - **Objectif** : Identifier les jeunes qui risquent de ne plus utiliser le Pass Jeunes.
 - **Définition** : churn = aucune opération dans les 6 mois qui suivent la date de coupure, parmi les jeunes inscrits dont le pass reste valide pendant ces 6 mois (l'expiration à 30 ans n'est pas un abandon).
 - **Protocole** : validation temporelle. Variables calculées au 2023-12-31 pour l'apprentissage ; sélection du modèle (Logistic Regression, Random Forest, Gradient Boosting, XGBoost, Stacking) et du seuil par validation croisée 5 plis, SMOTE refait dans chaque pli ; test unique sur la coupure 2024-06-30, jamais vue à l'entraînement.
-- **Features** : 32 variables (récence, fréquence, montants, fenêtres 30/90/180/365 jours, tendance, parts par catégorie, ancienneté, âge, jours avant expiration du pass).
-- **Performance (test hors période)** : modèle retenu Logistic Regression, AUC-ROC 0,81, F1 0,74 (précision 0,65, rappel 0,88) ; référence naïve fondée sur la seule récence : AUC 0,78. Validation croisée : AUC 0,75 à 0,77 selon le modèle.
+- **Features** : 31 variables (récence, fréquence, montants, fenêtres 30/90/180/365 jours, tendance, parts par catégorie, ancienneté, âge, jours avant expiration du pass).
+- **Performance (test hors période)** : modèle retenu Logistic Regression, AUC-ROC 0,81, F1 0,74 (précision 0,62, rappel 0,91) ; référence naïve fondée sur la seule récence : AUC 0,78. Validation croisée : AUC 0,76 à 0,77 selon le modèle.
 - **Intégration** : `integrate_churn_powerbi.py` recharge le modèle sauvegardé (`churn_model.joblib`), score les jeunes à la dernière date disponible (risque sur les 6 mois suivants) et publie probabilité, prédiction et segment de risque.
 
 ### 2. Segmentation Comportementale (Clustering)
 - **Objectif** : Créer des profils types d'utilisateurs.
-- **Algorithme** : K-Means sur 16 variables RFM et comportementales ; K choisi par le score de silhouette (K=2, silhouette 0,32).
-- **Segments** : *Super-Actif* (20,8 %), *Régulier* (56,6 %), et *Inactif* (22,6 %), segment de règle pour les jeunes sans aucune opération, exclus du K-Means.
+- **Algorithme** : K-Means sur 15 variables RFM et comportementales ; K choisi par le score de silhouette (K=2, silhouette 0,33).
+- **Segments** : *Super-Actif* (21,1 %), *Régulier* (56,3 %), et *Inactif* (22,6 %), segment de règle pour les jeunes sans aucune opération, exclus du K-Means.
 
 ### 3. Moteur de Recommandation Personnalisée
 - **Objectif** : Suggérer à chaque jeune les offres les plus pertinentes.
@@ -134,7 +134,7 @@ Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_c
 ### Étapes de lancement
 1. **Base de données** : exécutez les scripts SQL dans `etl_dwh/db/` pour créer les bases sources, `STAGING_MJCC` et `DWH_MJCC`. Pour jam3iya_db, après `fk_validation_cin_trigger.sql`, chargez `source_data_sql/scripts_sql/00_jam3iya_cin_beneficiaires_valides.sql` avant `08_jam3iya_personne_association.sql` (sinon le trigger rejette les personnes liées par CIN). Les données de démonstration se régénèrent avec `python etl_dwh/db/source_data_sql/generate_source_data.py`.
 2. **ETL** : lancez le script d'orchestration `python etl_dwh/execute_full_dwh_etl.py` (ou déployez le projet SSIS `etl_dwh/SSIS/ETL_MJCC`) pour charger les données.
-3. **Modèle sémantique** : déployez le projet SSAS `etl_dwh/SSIS/SSAS_MJCC` (`Model.bim`) sur votre instance SSAS Tabular.
+3. **Modèle sémantique** : déployez le projet SSAS `etl_dwh/SSIS/SSAS_MJCC` (`Model.bim`) sur votre instance SSAS Tabular, depuis Visual Studio ou avec `python etl_dwh/SSIS/SSAS_MJCC/deploy_model.py`. Le service SQL Browser doit être démarré pour une instance nommée.
 4. **Machine Learning** :
    - `pip install -r requirements.txt`
    - Instance par défaut : `localhost`, base `DWH_MJCC`, cube `localhost\SSASTAB` / `SSAS_MJCC_PROD`. Variables d'environnement facultatives : `MJCC_SQL_SERVER`, `MJCC_DWH_DATABASE`, `MJCC_ODBC_DRIVER`, `MJCC_SSAS_SERVER`, `MJCC_SSAS_DATABASE`, `MJCC_TOM_DLL`.
