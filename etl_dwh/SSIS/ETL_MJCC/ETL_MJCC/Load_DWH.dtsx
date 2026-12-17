@@ -666,6 +666,12 @@ FROM dbo.stg_jam3iya_association</property>
                           externalMetadataColumnId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].ExternalColumns[en_situation_handicap]"
                           lineageId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].Columns[en_situation_handicap]" />
                         <inputColumn
+                          refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].Columns[est_membre_association]"
+                          cachedDataType="bool"
+                          cachedName="est_membre_association"
+                          externalMetadataColumnId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].ExternalColumns[est_membre_association]"
+                          lineageId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].Columns[est_membre_association]" />
+                        <inputColumn
                           refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].Columns[statut_pass]"
                           cachedDataType="wstr"
                           cachedLength="20"
@@ -741,6 +747,10 @@ FROM dbo.stg_jam3iya_association</property>
                           dataType="bool"
                           name="en_situation_handicap" />
                         <externalMetadataColumn
+                          refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].ExternalColumns[est_membre_association]"
+                          dataType="bool"
+                          name="est_membre_association" />
+                        <externalMetadataColumn
                           refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Destination.Inputs[OLE DB Destination Input].ExternalColumns[statut_pass]"
                           dataType="wstr"
                           length="20"
@@ -808,26 +818,37 @@ FROM dbo.stg_jam3iya_association</property>
                       dataType="System.String"
                       description="The SQL command to be executed."
                       name="SqlCommand"
-                      UITypeEditor="Microsoft.DataTransformationServices.Controls.ModalMultilineStringEditor">SELECT 
-    id AS source_id,
-    cin,
-    nom,
-    prenom,
-    genre,
-    date_naissance,
-    nationalite,
-    type_statut,
-    en_situation_handicap,
-    statut_pass,
-    CASE 
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 16 AND 18 THEN N'16-18'
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 19 AND 22 THEN N'19-22'
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 23 AND 25 THEN N'23-25'
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 26 AND 30 THEN N'26-30'
+                      UITypeEditor="Microsoft.DataTransformationServices.Controls.ModalMultilineStringEditor">SELECT
+    b.id AS source_id,
+    b.cin,
+    b.nom,
+    b.prenom,
+    b.genre,
+    b.date_naissance,
+    b.nationalite,
+    b.type_statut,
+    b.en_situation_handicap,
+    b.statut_pass,
+    CASE
+        WHEN a.age &lt;= 18 THEN N'16-18'
+        WHEN a.age &lt;= 22 THEN N'19-22'
+        WHEN a.age &lt;= 25 THEN N'23-25'
+        WHEN a.age &lt;= 30 THEN N'26-30'
         ELSE N'+30'
     END AS tranche_age,
-    date_inscription
-FROM dbo.stg_passjeunes_beneficiaire</property>
+    b.date_inscription,
+    CAST(CASE WHEN EXISTS (
+        SELECT 1 FROM dbo.stg_jam3iya_personne_association p
+        WHERE p.jeune_cin = b.cin AND p.statut = 'Actif'
+    ) THEN 1 ELSE 0 END AS BIT) AS est_membre_association
+FROM dbo.stg_passjeunes_beneficiaire b
+-- Age revolu a la date des dernieres donnees (derniere operation), et non au jour du chargement.
+CROSS JOIN (SELECT CAST(MAX(date_operation) AS DATE) AS date_ref FROM dbo.stg_passjeunes_operation) d
+CROSS APPLY (
+    SELECT DATEDIFF(YEAR, b.date_naissance, d.date_ref)
+         - CASE WHEN DATEADD(YEAR, DATEDIFF(YEAR, b.date_naissance, d.date_ref), b.date_naissance) &gt; d.date_ref
+                THEN 1 ELSE 0 END AS age
+) a</property>
                     <property
                       dataType="System.String"
                       description="The variable that contains the SQL command to be executed."
@@ -952,6 +973,15 @@ FROM dbo.stg_passjeunes_beneficiaire</property>
                           name="en_situation_handicap"
                           truncationRowDisposition="FailComponent" />
                         <outputColumn
+                          refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].Columns[est_membre_association]"
+                          dataType="bool"
+                          errorOrTruncationOperation="Conversion"
+                          errorRowDisposition="FailComponent"
+                          externalMetadataColumnId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].ExternalColumns[est_membre_association]"
+                          lineageId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].Columns[est_membre_association]"
+                          name="est_membre_association"
+                          truncationRowDisposition="FailComponent" />
+                        <outputColumn
                           refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].Columns[statut_pass]"
                           dataType="wstr"
                           errorOrTruncationOperation="Conversion"
@@ -1028,6 +1058,10 @@ FROM dbo.stg_passjeunes_beneficiaire</property>
                           dataType="bool"
                           name="en_situation_handicap" />
                         <externalMetadataColumn
+                          refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].ExternalColumns[est_membre_association]"
+                          dataType="bool"
+                          name="est_membre_association" />
+                        <externalMetadataColumn
                           refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Output].ExternalColumns[statut_pass]"
                           dataType="wstr"
                           length="20"
@@ -1101,6 +1135,11 @@ FROM dbo.stg_passjeunes_beneficiaire</property>
                           dataType="bool"
                           lineageId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Error Output].Columns[en_situation_handicap]"
                           name="en_situation_handicap" />
+                        <outputColumn
+                          refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Error Output].Columns[est_membre_association]"
+                          dataType="bool"
+                          lineageId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Error Output].Columns[est_membre_association]"
+                          name="est_membre_association" />
                         <outputColumn
                           refId="Package\SEQ_Load_Dimensions\DFT_Load_dim_beneficiaire\OLE DB Source.Outputs[OLE DB Source Error Output].Columns[statut_pass]"
                           dataType="wstr"
@@ -1929,8 +1968,8 @@ FROM dbo.stg_jam3iya_maison_jeunes</property>
     montant_a_payer,
     solde_initial,
     solde_mensuel,
-    ville AS ville_offre,
-    region AS region_offre,
+    CAST(CAST(ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS ville_offre,
+    CAST(CAST(region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS region_offre,
     actif
 FROM dbo.stg_passjeunes_offre</property>
                     <property
@@ -2599,30 +2638,27 @@ FROM dbo.stg_passjeunes_offre</property>
                       UITypeEditor="Microsoft.DataTransformationServices.Controls.ModalMultilineStringEditor">SELECT DISTINCT 
     ville, 
     region,
-    CAST(CASE 
-        WHEN region LIKE 'Tanger%' THEN N'Nord'
-        WHEN region LIKE 'Oriental%' THEN N'Nord-Est'
-        WHEN region LIKE 'Fes%' OR region LIKE 'Fès%' THEN N'Centre-Nord'
-        WHEN region LIKE 'Rabat%' THEN N'Nord-Ouest'
-        WHEN region LIKE 'Beni%' OR region LIKE 'Béni%' THEN N'Centre'
-        WHEN region LIKE 'Casablanca%' THEN N'Centre-Ouest'
-        WHEN region LIKE 'Marrakech%' THEN N'Centre-Ouest'
-        WHEN region LIKE 'Souss%' THEN N'Sud-Ouest'
-        WHEN region LIKE 'Draa%' OR region LIKE 'Drâa%' THEN N'Sud-Est'
-        WHEN region LIKE 'Guelmim%' THEN N'Sud'
-        WHEN region LIKE 'Laayoune%' OR region LIKE 'Laâyoune%' THEN N'Sahara'
-        WHEN region LIKE 'Dakhla%' THEN N'Sahara'
+    CAST(CASE
+        WHEN region IN (N'Tanger-Tetouan-Al Hoceima', N'Rabat-Sale-Kenitra', N'Fes-Meknes', N'Oriental') THEN N'Nord'
+        WHEN region IN (N'Casablanca-Settat', N'Marrakech-Safi', N'Beni Mellal-Khenifra', N'Draa-Tafilalet') THEN N'Centre'
+        WHEN region IN (N'Souss-Massa', N'Guelmim-Oued Noun') THEN N'Sud'
+        WHEN region IN (N'Laayoune-Sakia El Hamra', N'Dakhla-Oued Ed-Dahab') THEN N'Sahara'
         ELSE N'Autre'
     END AS NVARCHAR(50)) AS zone_geo
 FROM (
-    SELECT ville, region FROM dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND ville &lt;&gt; ''
+    SELECT CAST(CAST(ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS ville, CAST(CAST(region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS region
+    FROM dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND ville &lt;&gt; '' AND region IS NOT NULL
     UNION
-    SELECT ville, region FROM dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND ville &lt;&gt; ''
+    SELECT CAST(CAST(ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS ville, CAST(CAST(region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS region
+    FROM dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND ville &lt;&gt; '' AND region IS NOT NULL
     UNION
-    SELECT ville, region FROM dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND ville &lt;&gt; ''
+    SELECT CAST(CAST(ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS ville, CAST(CAST(region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS region
+    FROM dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND ville &lt;&gt; '' AND region IS NOT NULL
     UNION
-    SELECT ville, region FROM dbo.stg_jam3iya_colonie_vacances WHERE ville IS NOT NULL AND ville &lt;&gt; ''
-) AS r</property>
+    SELECT CAST(CAST(ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS ville, CAST(CAST(region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AS region
+    FROM dbo.stg_jam3iya_colonie_vacances WHERE ville IS NOT NULL AND ville &lt;&gt; '' AND region IS NOT NULL
+) AS r
+WHERE region &lt;&gt; N'National'</property>
                     <property
                       dataType="System.String"
                       description="The variable that contains the SQL command to be executed."
@@ -3077,7 +3113,7 @@ OUTER APPLY (
 INNER JOIN DWH_MJCC.dbo.dim_association da ON a.association_id = da.source_id
 INNER JOIN DWH_MJCC.dbo.dim_maison_jeunes dm ON a.maison_jeunes_id = dm.source_id
 INNER JOIN dbo.stg_jam3iya_maison_jeunes m_stg ON a.maison_jeunes_id = m_stg.id
-INNER JOIN DWH_MJCC.dbo.dim_region dr ON m_stg.ville = dr.ville AND m_stg.region = dr.region</property>
+INNER JOIN DWH_MJCC.dbo.dim_region dr ON dr.ville = CAST(CAST(m_stg.ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT AND dr.region = CAST(CAST(m_stg.region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT</property>
                     <property
                       dataType="System.String"
                       description="The variable that contains the SQL command to be executed."
@@ -3655,8 +3691,8 @@ LEFT JOIN dbo.stg_passjeunes_beneficiaire sb ON sb.id = m.beneficiaire_id
 OUTER APPLY (
     SELECT TOP 1 r.region_id
     FROM DWH_MJCC.dbo.dim_region r
-    WHERE r.region = m.region
-    ORDER BY CASE WHEN r.ville = sb.ville THEN 0 ELSE 1 END, r.region_id
+    WHERE r.region = CAST(CAST(m.region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT
+    ORDER BY CASE WHEN r.ville = CAST(CAST(sb.ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT THEN 0 ELSE 1 END, r.region_id
 ) dr</property>
                     <property
                       dataType="System.String"
@@ -4140,14 +4176,13 @@ FROM dbo.stg_passjeunes_operation o
 INNER JOIN DWH_MJCC.dbo.dim_beneficiaire db ON o.beneficiaire_id = db.source_id
 INNER JOIN DWH_MJCC.dbo.dim_offre do ON o.offre_id = do.source_id
 LEFT JOIN dbo.stg_passjeunes_beneficiaire sb ON sb.id = o.beneficiaire_id
--- Une meme ville existe sous plusieurs regions (ex. region 'National' des offres) :
--- une seule ligne par operation, region de l'offre puis region du beneficiaire.
+-- Region de l'offre ; pour une offre nationale, region du beneficiaire qui l'utilise.
 OUTER APPLY (
     SELECT TOP 1 r.region_id
     FROM DWH_MJCC.dbo.dim_region r
-    WHERE r.ville = o.ville
+    WHERE r.ville = CAST(CAST(o.ville COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT
     ORDER BY CASE WHEN r.region = do.region_offre THEN 0
-                  WHEN r.region = sb.region THEN 1
+                  WHEN r.region = CAST(CAST(sb.region COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT THEN 1
                   ELSE 2 END, r.region_id
 ) dr</property>
                     <property

@@ -126,46 +126,84 @@ def load_jam3iya_script(cursor, path: Path, src_table: str, stg_table: str) -> i
 #  Requetes de chargement DWH
 # ---------------------------------------------------------------------------
 
-SQL_DIM_REGION = """
+def geo(col: str) -> str:
+    """
+    Libelle geographique sans accents ('Fès-Meknès' -> 'Fes-Meknes'). Le catalogue d'offres
+    ecrit villes et regions avec accents, les beneficiaires sans : sans cette normalisation,
+    une meme region existe deux fois dans dim_region. Le passage par la page de codes 1253
+    remplace chaque lettre accentuee par sa lettre de base.
+    """
+    return (f"CAST(CAST({col} COLLATE SQL_Latin1_General_CP1253_CI_AI AS VARCHAR(100)) "
+            "AS NVARCHAR(100)) COLLATE DATABASE_DEFAULT")
+
+
+# 'National' n'est pas une region mais la portee d'une offre (conservee dans
+# dim_offre.region_offre) : elle n'entre pas dans dim_region.
+SQL_DIM_REGION = f"""
 INSERT INTO dbo.dim_region (ville, region, zone_geo)
 SELECT DISTINCT
     ville,
     region,
     CASE
         WHEN region IN (N'Tanger-Tetouan-Al Hoceima', N'Rabat-Sale-Kenitra', N'Fes-Meknes', N'Oriental') THEN N'Nord'
-        WHEN region IN (N'Casablanca-Settat', N'Marrakech-Safi', N'Beni Mellal-Khénifra', N'Draa-Tafilalet') THEN N'Centre'
+        WHEN region IN (N'Casablanca-Settat', N'Marrakech-Safi', N'Beni Mellal-Khenifra', N'Draa-Tafilalet') THEN N'Centre'
         WHEN region IN (N'Souss-Massa', N'Guelmim-Oued Noun') THEN N'Sud'
-        ELSE N'Sahara'
+        WHEN region IN (N'Laayoune-Sakia El Hamra', N'Dakhla-Oued Ed-Dahab') THEN N'Sahara'
+        ELSE N'Autre'
     END AS zone_geo
 FROM (
-    SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND region IS NOT NULL
+    SELECT {geo('ville')} AS ville, {geo('region')} AS region
+    FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire WHERE ville IS NOT NULL AND region IS NOT NULL
     UNION
-    SELECT ville, region FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND region IS NOT NULL
+    SELECT {geo('ville')} AS ville, {geo('region')} AS region
+    FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes WHERE ville IS NOT NULL AND region IS NOT NULL
     UNION
-    SELECT ville, region FROM STAGING_MJCC.dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND region IS NOT NULL
-) AS v;
+    SELECT {geo('ville')} AS ville, {geo('region')} AS region
+    FROM STAGING_MJCC.dbo.stg_passjeunes_offre WHERE ville IS NOT NULL AND region IS NOT NULL
+) AS v
+WHERE region <> N'National';
 """
 
 SQL_DIM_BENEFICIAIRE = """
 INSERT INTO dbo.dim_beneficiaire (
     source_id, cin, nom, prenom, genre, date_naissance,
     nationalite, type_statut, en_situation_handicap, statut_pass,
-    tranche_age, date_inscription
+    tranche_age, date_inscription, est_membre_association
 )
 SELECT
-    id AS source_id, cin, nom, prenom, genre, date_naissance,
-    nationalite, type_statut, en_situation_handicap, statut_pass,
+    b.id AS source_id,
+    b.cin,
+    b.nom,
+    b.prenom,
+    b.genre,
+    b.date_naissance,
+    b.nationalite,
+    b.type_statut,
+    b.en_situation_handicap,
+    b.statut_pass,
     CASE
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 16 AND 18 THEN N'16-18'
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 19 AND 22 THEN N'19-22'
-        WHEN DATEDIFF(YEAR, date_naissance, GETDATE()) BETWEEN 23 AND 25 THEN N'23-25'
-        ELSE N'26-30'
+        WHEN a.age <= 18 THEN N'16-18'
+        WHEN a.age <= 22 THEN N'19-22'
+        WHEN a.age <= 25 THEN N'23-25'
+        WHEN a.age <= 30 THEN N'26-30'
+        ELSE N'+30'
     END AS tranche_age,
-    date_inscription
-FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire;
+    b.date_inscription,
+    CAST(CASE WHEN EXISTS (
+        SELECT 1 FROM STAGING_MJCC.dbo.stg_jam3iya_personne_association p
+        WHERE p.jeune_cin = b.cin AND p.statut = 'Actif'
+    ) THEN 1 ELSE 0 END AS BIT) AS est_membre_association
+FROM STAGING_MJCC.dbo.stg_passjeunes_beneficiaire b
+-- Age revolu a la date des dernieres donnees (derniere operation), et non au jour du chargement.
+CROSS JOIN (SELECT CAST(MAX(date_operation) AS DATE) AS date_ref FROM STAGING_MJCC.dbo.stg_passjeunes_operation) d
+CROSS APPLY (
+    SELECT DATEDIFF(YEAR, b.date_naissance, d.date_ref)
+         - CASE WHEN DATEADD(YEAR, DATEDIFF(YEAR, b.date_naissance, d.date_ref), b.date_naissance) > d.date_ref
+                THEN 1 ELSE 0 END AS age
+) a;
 """
 
-SQL_DIM_OFFRE = """
+SQL_DIM_OFFRE = f"""
 INSERT INTO dbo.dim_offre (
     source_id, nom_partenaire, secteur, categorie, nom_offre,
     description, conditions, type_avantage, valeur_avantage, unite_avantage,
@@ -189,8 +227,8 @@ SELECT
     montant_a_payer,
     solde_initial,
     solde_mensuel,
-    ville AS ville_offre,
-    region AS region_offre,
+    {geo('ville')} AS ville_offre,
+    {geo('region')} AS region_offre,
     actif
 FROM STAGING_MJCC.dbo.stg_passjeunes_offre;
 """
@@ -216,7 +254,7 @@ FROM STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes;
 # dim_region est au grain (ville, region) : chaque fait doit pointer vers UNE seule ligne.
 # Les OUTER APPLY ... TOP 1 garantissent une ligne de fait par ligne source (pas de fan-out).
 
-SQL_FAIT_OPERATIONS = """
+SQL_FAIT_OPERATIONS = f"""
 INSERT INTO dbo.fait_operations (
     source_id, temps_id, region_id, beneficiaire_id, offre_id, montant_reduction, nb_operations
 )
@@ -233,14 +271,13 @@ JOIN dbo.dim_beneficiaire b ON b.source_id = o.beneficiaire_id
 JOIN dbo.dim_offre f ON f.source_id = o.offre_id
 LEFT JOIN STAGING_MJCC.dbo.stg_passjeunes_beneficiaire sb ON sb.id = o.beneficiaire_id
 LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(o.date_operation AS DATE)
--- Une meme ville peut exister sous plusieurs regions (ex. region 'National' des offres) :
--- on retient la region de l'offre, sinon celle du beneficiaire.
+-- Region de l'offre ; pour une offre nationale, region du beneficiaire qui l'utilise.
 OUTER APPLY (
     SELECT TOP 1 dr.region_id
     FROM dbo.dim_region dr
-    WHERE dr.ville = o.ville
+    WHERE dr.ville = {geo('o.ville')}
     ORDER BY CASE WHEN dr.region = f.region_offre THEN 0
-                  WHEN dr.region = sb.region THEN 1
+                  WHEN dr.region = {geo('sb.region')} THEN 1
                   ELSE 2 END, dr.region_id
 ) r;
 """
@@ -263,7 +300,7 @@ JOIN dbo.dim_offre f ON f.source_id = s.offre_id
 LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(s.date_renouvellement AS DATE);
 """
 
-SQL_FAIT_ACTIVITES = """
+SQL_FAIT_ACTIVITES = f"""
 INSERT INTO dbo.fait_activites (
     source_id, temps_id, region_id, association_id, maison_id,
     type_activite, statut, budget, nb_participants, taux_satisfaction, budget_consomme, duree_jours
@@ -293,10 +330,10 @@ OUTER APPLY (
 ) rap
 LEFT JOIN STAGING_MJCC.dbo.stg_jam3iya_maison_jeunes stg_m ON stg_m.id = a.maison_jeunes_id
 LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(a.date_debut AS DATE)
-LEFT JOIN dbo.dim_region r ON r.ville = stg_m.ville AND r.region = stg_m.region;
+LEFT JOIN dbo.dim_region r ON r.ville = {geo('stg_m.ville')} AND r.region = {geo('stg_m.region')};
 """
 
-SQL_FAIT_MOTATAWI3 = """
+SQL_FAIT_MOTATAWI3 = f"""
 INSERT INTO dbo.fait_motatawi3 (
     source_id, temps_id, region_id, beneficiaire_id,
     edition, domaine_volontariat, niveau_etudes, statut_dossier, statut
@@ -319,8 +356,8 @@ LEFT JOIN dbo.dim_temps t ON t.date_complete = CAST(m.date_inscription AS DATE)
 OUTER APPLY (
     SELECT TOP 1 dr.region_id
     FROM dbo.dim_region dr
-    WHERE dr.region = m.region
-    ORDER BY CASE WHEN dr.ville = sb.ville THEN 0 ELSE 1 END, dr.region_id
+    WHERE dr.region = {geo('m.region')}
+    ORDER BY CASE WHEN dr.ville = {geo('sb.ville')} THEN 0 ELSE 1 END, dr.region_id
 ) r;
 """
 
