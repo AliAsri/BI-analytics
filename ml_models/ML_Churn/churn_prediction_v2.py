@@ -10,8 +10,9 @@ Definition
 Variables (toutes calculees avec les seules donnees connues a T)
     RFM, activite sur 30/90/180/365 jours, tendance recente, diversite des offres,
     repartition par categorie, anciennete, age et jours restants avant l'expiration
-    du pass (30 ans), genre, handicap, adhesion associative.
-    Les attributs instantanes calcules apres T (statut_pass, tranche_age du DWH)
+    du pass (30 ans), genre, handicap.
+    Les attributs instantanes calcules apres T (statut_pass, tranche_age,
+    est_membre_association du DWH)
     ne sont PAS utilises : ils feraient fuir l'information du futur.
 
 Protocole d'evaluation (validation temporelle)
@@ -86,7 +87,7 @@ def extract_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     print("=" * 70)
     df_benef = read_sql("""
         SELECT beneficiaire_id, source_id, genre, date_naissance, date_inscription,
-               en_situation_handicap, est_membre_association
+               en_situation_handicap
         FROM dbo.dim_beneficiaire
     """)
     df_ops = read_sql("""
@@ -172,7 +173,6 @@ def build_snapshot(df_benef: pd.DataFrame, df_ops: pd.DataFrame, cutoff: pd.Time
     X["jours_avant_expiration"] = (pop["date_expiration"] - cutoff).dt.days
     X["genre_homme"] = (pop["genre"] == "Homme").astype(int)
     X["en_situation_handicap"] = pop["en_situation_handicap"].fillna(0).astype(int)
-    X["est_membre_association"] = pop["est_membre_association"].fillna(0).astype(int)
     X = X.replace([np.inf, -np.inf], 0).astype(float)
 
     y = None

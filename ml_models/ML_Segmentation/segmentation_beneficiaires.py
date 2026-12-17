@@ -45,7 +45,7 @@ def extract_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
 
     df_benef = read_sql("""
         SELECT beneficiaire_id, source_id, genre, statut_pass,
-               en_situation_handicap, est_membre_association, date_inscription
+               en_situation_handicap, date_inscription
         FROM dbo.dim_beneficiaire
     """)
 
@@ -95,9 +95,8 @@ def feature_engineering(df_benef: pd.DataFrame, df_ops: pd.DataFrame, ref_date: 
     rfm['intensite'] = rfm['monetary'] / np.maximum(rfm['nb_jours_actifs'], 1)
     rfm.drop(columns=['premiere_op', 'derniere_op'], inplace=True)
 
-    df = rfm.merge(df_benef[['beneficiaire_id', 'date_inscription', 'est_membre_association']], on='beneficiaire_id', how='left')
+    df = rfm.merge(df_benef[['beneficiaire_id', 'date_inscription']], on='beneficiaire_id', how='left')
     df['anciennete'] = (ref_date - df['date_inscription']).dt.days
-    df['est_membre_association'] = df['est_membre_association'].fillna(0).astype(int)
     df.drop(columns=['date_inscription'], inplace=True)
 
     feature_cols = [c for c in df.columns if c != 'beneficiaire_id']

@@ -32,7 +32,11 @@ def dwh_connection_string() -> str:
     server = os.environ.get("MJCC_SQL_SERVER", "localhost")
     database = os.environ.get("MJCC_DWH_DATABASE", "DWH_MJCC")
     driver = os.environ.get("MJCC_ODBC_DRIVER", "ODBC Driver 17 for SQL Server")
-    return f"Driver={{{driver}}};Server={server};Database={database};Trusted_Connection=yes;"
+    # UseFMTONLY : sans cette option, le pilote ne connait pas le type des colonnes d'une table
+    # temporaire (#ml_stage) et envoie les decimaux en texte ; une valeur comme 1e-04 est alors
+    # refusee ("Error converting data type varchar to numeric").
+    return (f"Driver={{{driver}}};Server={server};Database={database};"
+            "Trusted_Connection=yes;UseFMTONLY=Yes;")
 
 
 def connect(autocommit: bool = False):
