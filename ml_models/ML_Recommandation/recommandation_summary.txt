@@ -6,9 +6,9 @@ Offres Actives       : 114
 Algorithme          : Collaborative Filtering item-item (Cosine Similarity) + repli popularite
 Regles              : offres actives uniquement, 3 libelles distincts, offres deja utilisees exclues
 
-Top 5 Secteurs Recommandes :
-  Culture              : 6,261 (62.6%)
-  Santé                : 2,486 (24.9%)
-  Loisir               : 390 (3.9%)
-  Transport            : 287 (2.9%)
-  Academy              : 282 (2.8%)
+Top 5 secteurs (premiere offre recommandee) :
+  Loisir               : 4,140 (41.4%)
+  Culture              : 2,291 (22.9%)
+  Santé                : 2,266 (22.7%)
+  Transport            : 1,123 (11.2%)
+  Academy              : 70 (0.7%)

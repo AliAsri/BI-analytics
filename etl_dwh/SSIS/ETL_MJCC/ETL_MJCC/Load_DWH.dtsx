@@ -3098,9 +3098,9 @@ WHERE region &lt;&gt; N'National'</property>
     a.type_activite,
     a.statut,
     a.budget,
-    ISNULL(r.nb_participants, 0) AS nb_participants,
-    ISNULL(r.taux_satisfaction, 0) AS taux_satisfaction,
-    ISNULL(r.budget_consomme, 0) AS budget_consomme,
+    r.nb_participants,
+    r.taux_satisfaction,
+    r.budget_consomme,
     DATEDIFF(DAY, a.date_debut, a.date_fin) AS duree_jours
 FROM dbo.stg_jam3iya_activite a
 -- activite_id n'est pas unique dans rapport_activite : on garde le dernier rapport envoye.

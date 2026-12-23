@@ -40,7 +40,7 @@ def apply_configuration_changes(config_path: str, offers_path: str) -> None:
     # Update CATEGORIES_CIBLES_COLONIE
     new_cat_colonie = (
         'CATEGORIES_CIBLES_COLONIE = [\n'
-        '    "Enfants 7-15 ans", "Adolescents 15-18 ans", "Jeunes 18-45 ans",\n'
+        '    "Enfants 7-15 ans", "Adolescents 15-18 ans",\n'
         '    "Enfants en situation de handicap"\n'
         ']\n'
     )

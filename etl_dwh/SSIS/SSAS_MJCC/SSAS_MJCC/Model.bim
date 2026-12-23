@@ -858,6 +858,15 @@
             "expression": " SUM(fait_activites[budget_consomme])"
           },
           {
+            "name": "Budget_Activites_Avec_Rapport",
+            "expression": "CALCULATE(SUM(fait_activites[budget]), NOT ISBLANK(fait_activites[budget_consomme]))"
+          },
+          {
+            "name": "Taux_Consommation_Budget",
+            "expression": "DIVIDE([Budget_Consomme_Activites], [Budget_Activites_Avec_Rapport], 0)",
+            "formatString": "0.0%"
+          },
+          {
             "name": "Satisfaction_Moyenne",
             "expression": " AVERAGE(fait_activites[taux_satisfaction])"
           },

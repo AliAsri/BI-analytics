@@ -314,14 +314,16 @@ SELECT
     a.type_activite,
     a.statut,
     a.budget,
-    ISNULL(rap.nb_participants, 0) AS nb_participants,
-    ISNULL(rap.taux_satisfaction, 0) AS taux_satisfaction,
-    ISNULL(rap.budget_consomme, 0) AS budget_consomme,
+    rap.nb_participants,
+    rap.taux_satisfaction,
+    rap.budget_consomme,
     ISNULL(DATEDIFF(DAY, a.date_debut, a.date_fin), 1) AS duree_jours
 FROM STAGING_MJCC.dbo.stg_jam3iya_activite a
 JOIN dbo.dim_association assoc ON assoc.source_id = a.association_id
 JOIN dbo.dim_maison_jeunes m ON m.source_id = a.maison_jeunes_id
 -- activite_id n'est pas unique dans rapport_activite : on garde le dernier rapport envoye.
+-- Sans rapport, les mesures restent NULL (inconnues) : un 0 fausserait la satisfaction
+-- moyenne et le taux de consommation du budget.
 OUTER APPLY (
     SELECT TOP 1 ra.nb_participants, ra.taux_satisfaction, ra.budget_consomme
     FROM STAGING_MJCC.dbo.stg_jam3iya_rapport_activite ra

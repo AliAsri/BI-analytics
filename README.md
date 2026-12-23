@@ -99,7 +99,7 @@ Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_c
 ### 3. Moteur de Recommandation Personnalisée
 - **Objectif** : Suggérer à chaque jeune les offres les plus pertinentes.
 - **Algorithme** : Filtrage Collaboratif item-item (Similarité Cosinus) + repli sur les offres les plus populaires.
-- **Règles** : 3 offres actives réelles et distinctes par jeune, hors offres déjà utilisées, plus un secteur recommandé.
+- **Règles** : 3 offres actives réelles et distinctes par jeune, hors offres déjà utilisées, plus le secteur de la première offre recommandée.
 
 ---
 
@@ -107,7 +107,7 @@ Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_c
 
 ```text
 📂 Projet_MJCC/
-├── 📁 bi_dashboard/        # Rapports Power BI (.pbix) et thèmes JSON
+├── 📁 bi_dashboard/        # Rapport Power BI (.pbix)
 ├── 📁 etl_dwh/             # Scripts SQL de création du DWH et packages SSIS/SSAS
 ├── 📁 ml_models/           # Scripts Python d'Intelligence Artificielle
 │   ├── ML_Churn/           # Prédiction de désabonnement
@@ -140,9 +140,4 @@ Les algorithmes Python lisent le DWH via `pyodbc` (module commun `ml_models/ml_c
    - Instance par défaut : `localhost`, base `DWH_MJCC`, cube `localhost\SSASTAB` / `SSAS_MJCC_PROD`. Variables d'environnement facultatives : `MJCC_SQL_SERVER`, `MJCC_DWH_DATABASE`, `MJCC_ODBC_DRIVER`, `MJCC_SSAS_SERVER`, `MJCC_SSAS_DATABASE`, `MJCC_TOM_DLL`.
    - `python ml_models/ML_Churn/churn_prediction_v2.py` (entraîne, évalue, sauvegarde le modèle), puis `python ml_models/ML_Churn/integrate_churn_powerbi.py` (score et publie).
    - `python ml_models/ML_Segmentation/segmentation_beneficiaires.py` et `python ml_models/ML_Recommandation/recommandation_offres.py`.
-5. **Power BI** : ouvrez `bi_dashboard/MJCC_Dashboard.pbix` et actualisez les données pour visualiser les analyses et les KPIs ML. Le rapport embarque sa propre copie du modèle : après une évolution de `Model.bim` (colonnes ML, types de date), actualisez-le ou reconnectez-le au cube.
-
----
-
-## 📄 Documentation complémentaire
-
+5. **Power BI** : ouvrez `bi_dashboard/MJCC_Dashboard.pbix` (le cube doit être démarré). Le rapport interroge le cube `SSAS_MJCC_PROD` en DirectQuery et n'importe aucune donnée : après une évolution de `Model.bim`, redéployez le cube puis cliquez sur Actualiser.

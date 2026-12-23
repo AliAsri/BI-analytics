@@ -5,8 +5,8 @@
 =============================================================================
 
 Ce module implémente un moteur de recommandation hybride :
-    1. Collaborative Filtering (Similarité Cosinus sur matrice bénéficiaire x offre).
-    2. Content-Based Filtering (Affinité par secteur en fallback).
+    1. Collaborative Filtering item-item (similarité cosinus entre offres, matrice bénéficiaire x offre).
+    2. Repli sur les offres les plus populaires (jeunes sans historique, ou candidats insuffisants).
     3. Recommandation des 3 meilleures offres par jeune.
     4. Intégration dans SQL Server (dbo.ml_score_beneficiaire) puis rafraîchissement SSAS.
 
@@ -110,19 +110,13 @@ def generate_recommendations(df_benef: pd.DataFrame, df_ops: pd.DataFrame, df_of
     print("=" * 70)
 
     offre_name_map = {r['offre_id']: f"{r['nom_offre']} ({r['nom_partenaire']})" for _, r in df_offres.iterrows()}
+    offre_secteur_map = dict(zip(df_offres['offre_id'], df_offres['secteur']))
 
-    user_fav_secteur = df_ops.groupby(['beneficiaire_id', 'secteur'])['nb_operations'].sum().reset_index()
-    user_fav_secteur = user_fav_secteur.sort_values(['beneficiaire_id', 'nb_operations'], ascending=[True, False])
-    user_top_secteur = user_fav_secteur.groupby('beneficiaire_id').first()['secteur'].to_dict()
-
-    global_top_secteurs = df_ops['secteur'].value_counts().index.tolist()
     offres_actives = set(df_offres['offre_id'])
     top_global_actives = [oid for oid in top_global_offres.index if oid in offres_actives]
     recommandations = []
 
     for bid in df_benef['beneficiaire_id']:
-        fav_sec = user_top_secteur.get(bid, global_top_secteurs[0])
-        
         if bid in user_item_matrix.index:
             user_history = user_item_matrix.loc[bid]
             used_offres = set(user_history[user_history > 0].index)
@@ -144,11 +138,14 @@ def generate_recommendations(df_benef: pd.DataFrame, df_ops: pd.DataFrame, df_of
         # parfois en plusieurs exemplaires (une par ville) sous le meme nom et partenaire.
         deja_vus = {offre_name_map.get(oid) for oid in used_offres}
         recs = []
+        secteur_rec = None   # secteur de la premiere offre recommandee
         for oid in candidats:
             nom = offre_name_map.get(oid)
             if nom is None or nom in deja_vus:
                 continue
             deja_vus.add(nom)
+            if not recs:
+                secteur_rec = offre_secteur_map.get(oid)
             recs.append(nom)
             if len(recs) == 3:
                 break
@@ -160,7 +157,7 @@ def generate_recommendations(df_benef: pd.DataFrame, df_ops: pd.DataFrame, df_of
             'recommandation_offre_1': rec_1,
             'recommandation_offre_2': rec_2,
             'recommandation_offre_3': rec_3,
-            'secteur_recommande': fav_sec
+            'secteur_recommande': secteur_rec
         })
 
     df_recs = pd.DataFrame(recommandations)

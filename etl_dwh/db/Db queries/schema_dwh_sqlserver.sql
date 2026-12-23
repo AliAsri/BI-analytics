@@ -112,7 +112,7 @@ CREATE TABLE dbo.dim_region (
     region_id       INT IDENTITY(1,1) PRIMARY KEY,
     ville           NVARCHAR(100) NOT NULL,
     region          NVARCHAR(100) NOT NULL,
-    zone_geo        NVARCHAR(50)  NOT NULL,   -- Nord, Centre, Sud, Est, Sahara
+    zone_geo        NVARCHAR(50)  NOT NULL,   -- Nord, Centre, Sud, Sahara
 
     CONSTRAINT uq_dim_region UNIQUE (ville, region)
 );
@@ -284,9 +284,10 @@ CREATE TABLE dbo.fait_activites (
     statut              NVARCHAR(20)  NOT NULL,
     -- Mesures
     budget              DECIMAL(12,2) NOT NULL DEFAULT 0,
-    nb_participants     INT           DEFAULT 0,
-    taux_satisfaction   DECIMAL(5,2)  DEFAULT 0,
-    budget_consomme     DECIMAL(12,2) DEFAULT 0,
+    -- NULL si l'activite n'a pas (encore) de rapport
+    nb_participants     INT           NULL,
+    taux_satisfaction   DECIMAL(5,2)  NULL,
+    budget_consomme     DECIMAL(12,2) NULL,
     duree_jours         INT           DEFAULT 0
 );
 GO
