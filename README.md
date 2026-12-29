@@ -35,8 +35,6 @@ Schéma en étoile de 6 dimensions (bénéficiaire, offre, association, maison d
 | `fait_motatawi3` | une inscription au volontariat |
 | `fait_activites` | une activité associative |
 
-![Schéma en étoile](etl_dwh/screenshots/star%20schema%20DWH.png)
-
 ## Tableau de bord
 
 Six pages Power BI : Synthèse Exécutive, Opérations & Offres, Volontariat Motatawi3, Vie Associative & Maisons, Démographie & Inclusion, Intelligence Artificielle & ML.
