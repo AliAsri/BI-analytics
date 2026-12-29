@@ -182,7 +182,7 @@ def visualize_recommendations(df_recs: pd.DataFrame, df_offres: pd.DataFrame, us
                          'ytick.color': COLORS['text'], 'font.size': 11})
 
     fig = plt.figure(figsize=(18, 10))
-    gs = GridSpec(2, 2, figure=fig, hspace=0.35, wspace=0.3)
+    gs = GridSpec(2, 2, figure=fig, hspace=0.35, wspace=0.72)
     fig.suptitle('MOTEUR DE RECOMMANDATION D\'OFFRES PERSONNALISEES', fontsize=18, fontweight='bold', color='white', y=0.98)
 
     ax1 = fig.add_subplot(gs[0, 0])
